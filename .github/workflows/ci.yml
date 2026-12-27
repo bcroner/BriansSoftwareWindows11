@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Brian Croner / Brians Software
+
+name: Build & Verify BriansSoftwareWindows11
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-win32-and-tests:
+    name: Win32 Layer & PE32+ Loader (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ ubuntu-latest, macos-latest ]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure & Build Win32 Compatibility Layer
+        run: |
+          cmake -B build -DBUILD_SHELL=OFF -DBUILD_WIN32_LAYER=ON -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j4
+
+      - name: Run Win32 & PE32+ Self-Tests
+        run: |
+          ./build/win32-layer/win32_hello
+          ./build/win32-layer/pe_inspect
+
+  build-bootable-iso:
+    name: x86_64 Multiboot2 Kernel & ISO (Ubuntu)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Cross-Build & ISO Packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld grub-pc-bin grub-common xorriso mtools
+
+      - name: Build Bootable ISO
+        run: |
+          ./tools/build_iso_and_run.sh --no-run
+
+      - name: Upload Bootable ISO Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BriansSoftwareWindows11-x86_64-ISO
+          path: build/BriansSoftwareWindows11.iso

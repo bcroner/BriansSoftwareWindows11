@@ -14,6 +14,15 @@ multiboot_header:
     .long MULTIBOOT2_HEADER_LEN
     .long MULTIBOOT2_CHECKSUM
 
+    // Framebuffer tag (type = 5, flags = 0, size = 20, 1280x720x32)
+    .align 8
+    .short 5
+    .short 0
+    .long 20
+    .long 1280
+    .long 720
+    .long 32
+
     // End tag
     .align 8
     .short 0
@@ -27,8 +36,8 @@ pml4_table:
     .skip 4096
 pdpt_table:
     .skip 4096
-pd_table:
-    .skip 4096
+pd_tables:
+    .skip 4096 * 4
 
 .align 16
 stack_bottom:
@@ -38,9 +47,9 @@ stack_top:
 .section .rodata
 .align 8
 gdt64:
-    .quad 0x0000000000000000              // Null descriptor
-    .quad (1<<43) | (1<<44) | (1<<47) | (1<<53) // 64-bit Code segment
-    .quad (1<<44) | (1<<47) | (1<<41)     // Data segment
+    .quad 0x0000000000000000
+    .quad (1<<43) | (1<<44) | (1<<47) | (1<<53)
+    .quad (1<<44) | (1<<47) | (1<<41)
 gdt64_pointer:
     .word . - gdt64 - 1
     .quad gdt64
@@ -54,21 +63,37 @@ _start:
     cli
     mov $stack_top, %esp
 
-    // Save Multiboot2 magic (EAX) and info pointer (EBX)
+    // Preserve Multiboot2 magic (EAX -> EDI) and info struct pointer (EBX -> ESI)
     mov %eax, %edi
     mov %ebx, %esi
 
-    // Identity map first 2 MiB using 2 MiB huge page
+    // Link PML4[0] -> pdpt_table
     mov $pdpt_table, %eax
     or $0x03, %eax
     mov %eax, pml4_table
 
-    mov $pd_table, %eax
+    // Identity-map first 4 GiB using four 1 GiB-aligned Page Directories (2 MiB huge pages)
+    // This covers high MMIO linear framebuffers (e.g., 0xFD000000)
+    xor %ecx, %ecx
+map_pdpt_loop:
+    mov %ecx, %eax
+    shl $12, %eax
+    add $pd_tables, %eax
     or $0x03, %eax
-    mov %eax, pdpt_table
+    mov %eax, pdpt_table(,%ecx,8)
+    inc %ecx
+    cmp $4, %ecx
+    jl map_pdpt_loop
 
-    mov $0x00000083, %eax
-    mov %eax, pd_table
+    xor %ecx, %ecx
+map_pd_loop:
+    mov %ecx, %eax
+    shl $21, %eax
+    or $0x83, %eax
+    mov %eax, pd_tables(,%ecx,8)
+    inc %ecx
+    cmp $2048, %ecx
+    jl map_pd_loop
 
     // Enable PAE
     mov %cr4, %eax
