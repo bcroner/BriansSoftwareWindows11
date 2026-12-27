@@ -4,6 +4,9 @@
 #include "keyboard.hpp"
 #include "mouse.hpp"
 #include "pmm.hpp"
+#include "ramfs.hpp"
+#include "pe_exec.hpp"
+#include "scheduler.hpp"
 #include <stddef.h>
 
 namespace {
@@ -19,6 +22,7 @@ constexpr uint32_t BG_COLOR = 0xFF0F172A;
 
 size_t g_cursorRow = 0;
 size_t g_cursorCol = 0;
+size_t g_promptLen = 5;
 bool   g_shiftDown = false;
 bool   g_startMenuOpen = false;
 uint64_t g_ticks = 0;
@@ -37,6 +41,12 @@ inline void outb(uint16_t port, uint8_t val) {
     asm volatile("outb %0, %1" : : "a"(val), "Nd"(port));
 }
 
+size_t str_len(const char* s) {
+    size_t n = 0;
+    while (s[n] != '\0') ++n;
+    return n;
+}
+
 bool str_eq(const char* a, const char* b) {
     size_t i = 0;
     while (a[i] != '\0' && b[i] != '\0') {
@@ -44,6 +54,15 @@ bool str_eq(const char* a, const char* b) {
         ++i;
     }
     return a[i] == b[i];
+}
+
+bool str_starts_with(const char* s, const char* prefix) {
+    size_t i = 0;
+    while (prefix[i] != '\0') {
+        if (s[i] != prefix[i]) return false;
+        ++i;
+    }
+    return true;
 }
 
 void print_u64(uint64_t val) {
@@ -69,6 +88,117 @@ void draw_cursor(bool visible) {
     BriansKernel::fb_fill_rect(g_fb, px, py, 8, 2, visible ? 0xFF38B6FF : BG_COLOR);
 }
 
+void print_prompt() {
+    char pathBuf[128];
+    BriansKernel::ramfs_get_cwd_path(pathBuf, sizeof(pathBuf));
+    BriansKernel::console_print(pathBuf);
+    BriansKernel::console_print("> ");
+    g_promptLen = str_len(pathBuf) + 2;
+}
+
+void handle_echo_command(const char* args) {
+    int redirectIdx = -1;
+    for (int i = 0; args[i] != '\0'; ++i) {
+        if (args[i] == '>') {
+            redirectIdx = i;
+            break;
+        }
+    }
+
+    if (redirectIdx < 0) {
+        BriansKernel::console_print(args);
+        BriansKernel::console_putchar('\n');
+        return;
+    }
+
+    char textBuf[128];
+    int tLen = redirectIdx;
+    while (tLen > 0 && args[tLen - 1] == ' ') --tLen;
+    for (int i = 0; i < tLen && i < 126; ++i) textBuf[i] = args[i];
+    textBuf[tLen] = '\n';
+    textBuf[tLen + 1] = '\0';
+
+    const char* fileName = args + redirectIdx + 1;
+    while (*fileName == ' ') ++fileName;
+    if (*fileName == '\0') {
+        BriansKernel::console_print("Syntax error: missing target filename.\n");
+        return;
+    }
+
+    if (BriansKernel::ramfs_write_file(BriansKernel::ramfs_cwd(), fileName, textBuf, static_cast<size_t>(tLen + 1))) {
+        BriansKernel::console_print("Wrote file: ");
+        BriansKernel::console_print(fileName);
+        BriansKernel::console_putchar('\n');
+    }
+}
+
+void run_command_str(const char* cmd) {
+    if (str_eq(cmd, "help")) {
+        BriansKernel::console_print("Commands: help, ver, sysinfo, meminfo, ps, dir, cd, mkdir, type, echo, run, cls, reboot\n");
+    } else if (str_eq(cmd, "ver")) {
+        BriansKernel::console_print("BriansSoftwareWindows11 Pro [Version 0.1.0-AGPLv3]\n");
+    } else if (str_eq(cmd, "sysinfo")) {
+        BriansKernel::console_print("Arch: x86_64 Long Mode | Display: 1280x720x32bpp | RAMFS + PE32+ + Scheduler Active\n");
+    } else if (str_eq(cmd, "meminfo")) {
+        BriansKernel::MemoryStats st = BriansKernel::pmm_get_stats();
+        BriansKernel::console_print("RAM Total: ");
+        print_u64(st.totalBytes / (1024 * 1024));
+        BriansKernel::console_print(" MiB | Free: ");
+        print_u64(st.freeBytes / (1024 * 1024));
+        BriansKernel::console_print(" MiB | Heap Used: ");
+        print_u64(st.heapAllocatedBytes);
+        BriansKernel::console_print(" B\n");
+    } else if (str_eq(cmd, "ps")) {
+        BriansKernel::scheduler_print_tasks();
+    } else if (str_eq(cmd, "dir")) {
+        BriansKernel::VfsNode* dir = BriansKernel::ramfs_cwd();
+        BriansKernel::VfsNode* child = dir ? dir->firstChild : nullptr;
+        while (child) {
+            if (child->isDirectory) {
+                BriansKernel::console_print("<DIR>   ");
+            } else {
+                print_u64(child->size);
+                BriansKernel::console_print(" B   ");
+            }
+            BriansKernel::console_print(child->name);
+            BriansKernel::console_putchar('\n');
+            child = child->nextSibling;
+        }
+    } else if (str_starts_with(cmd, "cd ")) {
+        if (!BriansKernel::ramfs_cd(cmd + 3)) {
+            BriansKernel::console_print("The system cannot find the path specified.\n");
+        }
+    } else if (str_starts_with(cmd, "mkdir ")) {
+        if (BriansKernel::ramfs_mkdir(BriansKernel::ramfs_cwd(), cmd + 6)) {
+            BriansKernel::console_print("Directory created.\n");
+        }
+    } else if (str_starts_with(cmd, "type ")) {
+        BriansKernel::VfsNode* f = BriansKernel::ramfs_find_child(BriansKernel::ramfs_cwd(), cmd + 5);
+        if (f && !f->isDirectory && f->data) {
+            BriansKernel::console_print(reinterpret_cast<const char*>(f->data));
+        } else {
+            BriansKernel::console_print("File not found.\n");
+        }
+    } else if (str_starts_with(cmd, "echo ")) {
+        handle_echo_command(cmd + 5);
+    } else if (str_starts_with(cmd, "run ")) {
+        BriansKernel::VfsNode* exe = BriansKernel::ramfs_find_child(BriansKernel::ramfs_cwd(), cmd + 4);
+        if (exe && !exe->isDirectory && exe->data) {
+            BriansKernel::pe_execute_buffer(exe->data, exe->size);
+        } else {
+            BriansKernel::console_print("Executable not found in current directory.\n");
+        }
+    } else if (str_eq(cmd, "cls")) {
+        BriansKernel::console_clear();
+    } else if (str_eq(cmd, "reboot")) {
+        outb(0x64, 0xFE);
+    } else {
+        BriansKernel::console_print("Unknown command: '");
+        BriansKernel::console_print(cmd);
+        BriansKernel::console_print("'. Type 'help'.\n");
+    }
+}
+
 void render_start_menu_popup() {
     if (!g_fb.available) return;
     uint32_t menuW = 360;
@@ -83,60 +213,19 @@ void render_start_menu_popup() {
     BriansKernel::fb_fill_rect(g_fb, menuX + 16, menuY + 38, menuW - 32, 2, 0xFF334155);
 
     BriansKernel::fb_fill_rect(g_fb, menuX + 20, menuY + 54, 150, 48, 0xFF1E293B);
-    BriansKernel::fb_draw_string(g_fb, menuX + 32, menuY + 70, "[1] Terminal", 0xFF38B6FF, 0xFF1E293B);
+    BriansKernel::fb_draw_string(g_fb, menuX + 32, menuY + 70, "Run hello.exe", 0xFF38B6FF, 0xFF1E293B);
 
     BriansKernel::fb_fill_rect(g_fb, menuX + 188, menuY + 54, 150, 48, 0xFF1E293B);
-    BriansKernel::fb_draw_string(g_fb, menuX + 200, menuY + 70, "[2] SysInfo", 0xFF2EC4B6, 0xFF1E293B);
+    BriansKernel::fb_draw_string(g_fb, menuX + 200, menuY + 70, "Task List (ps)", 0xFF2EC4B6, 0xFF1E293B);
 
     BriansKernel::fb_fill_rect(g_fb, menuX + 20, menuY + 114, 150, 48, 0xFF1E293B);
-    BriansKernel::fb_draw_string(g_fb, menuX + 32, menuY + 130, "[3] MemInfo", 0xFFFFB703, 0xFF1E293B);
+    BriansKernel::fb_draw_string(g_fb, menuX + 32, menuY + 130, "MemInfo", 0xFFFFB703, 0xFF1E293B);
 
     BriansKernel::fb_fill_rect(g_fb, menuX + 188, menuY + 114, 150, 48, 0xFF3F1D2E);
-    BriansKernel::fb_draw_string(g_fb, menuX + 200, menuY + 130, "[4] Reboot", 0xFFFCA5A5, 0xFF3F1D2E);
+    BriansKernel::fb_draw_string(g_fb, menuX + 200, menuY + 130, "Reboot", 0xFFFCA5A5, 0xFF3F1D2E);
 
     BriansKernel::fb_fill_rect(g_fb, menuX + 16, menuY + menuH - 44, menuW - 32, 1, 0xFF334155);
     BriansKernel::fb_draw_string(g_fb, menuX + 18, menuY + menuH - 30, "Admin | GNU AGPL-3.0-or-later", 0xFF94A3B8, 0xFF141E30);
-}
-
-void print_prompt() {
-    BriansKernel::console_print("C:\\> ");
-}
-
-void run_command_str(const char* cmd) {
-    if (str_eq(cmd, "help")) {
-        BriansKernel::console_print("Available Commands:\n");
-        BriansKernel::console_print("  help     - Show this command reference\n");
-        BriansKernel::console_print("  ver      - Display BriansSoftwareWindows11 OS version\n");
-        BriansKernel::console_print("  sysinfo  - Show CPU, IDT & Framebuffer specs\n");
-        BriansKernel::console_print("  meminfo  - Show PMM physical RAM & kmalloc heap stats\n");
-        BriansKernel::console_print("  cls      - Clear terminal screen\n");
-        BriansKernel::console_print("  reboot   - Trigger system reset via 8042 controller\n");
-    } else if (str_eq(cmd, "ver")) {
-        BriansKernel::console_print("BriansSoftwareWindows11 Pro [Version 0.1.0-AGPLv3]\n");
-    } else if (str_eq(cmd, "sysinfo")) {
-        BriansKernel::console_print("Architecture : x86_64 Long Mode (4GiB Identity Paging)\n");
-        BriansKernel::console_print("Display      : 1280x720x32bpp Linear Framebuffer + 8x16 Bitmap Font\n");
-        BriansKernel::console_print("Input        : 64-bit IDT + PS/2 Keyboard (IRQ1) + PS/2 Mouse (IRQ12)\n");
-        BriansKernel::console_print("License      : GNU AGPL-3.0-or-later\n");
-    } else if (str_eq(cmd, "meminfo")) {
-        BriansKernel::MemoryStats st = BriansKernel::pmm_get_stats();
-        BriansKernel::console_print("Total Physical RAM : ");
-        print_u64(st.totalBytes / (1024 * 1024));
-        BriansKernel::console_print(" MiB\nFree Physical RAM  : ");
-        print_u64(st.freeBytes / (1024 * 1024));
-        BriansKernel::console_print(" MiB\nKernel Heap Used   : ");
-        print_u64(st.heapAllocatedBytes);
-        BriansKernel::console_print(" Bytes\n");
-    } else if (str_eq(cmd, "cls")) {
-        BriansKernel::console_clear();
-    } else if (str_eq(cmd, "reboot")) {
-        BriansKernel::console_print("Rebooting system...\n");
-        outb(0x64, 0xFE);
-    } else {
-        BriansKernel::console_print("'");
-        BriansKernel::console_print(cmd);
-        BriansKernel::console_print("' is not recognized. Type 'help'.\n");
-    }
 }
 
 void execute_command() {
@@ -188,7 +277,7 @@ void console_putchar(char c) {
             console_clear();
         }
     } else if (c == '\b') {
-        if (g_cursorCol > 5) {
+        if (g_cursorCol > g_promptLen) {
             --g_cursorCol;
             fb_draw_char(g_fb, TERM_X + static_cast<uint32_t>(g_cursorCol) * 8,
                          TERM_Y + static_cast<uint32_t>(g_cursorRow) * 16, ' ', FG_COLOR, BG_COLOR);
@@ -217,6 +306,7 @@ void console_print(const char* str) {
 
 void desktop_tick_timer() {
     ++g_ticks;
+    scheduler_on_timer_tick();
     if (!g_fb.available || (g_ticks % 100) != 0) return;
 
     uint64_t totalSec = g_ticks / 100;
@@ -258,7 +348,8 @@ void desktop_handle_click(uint32_t x, uint32_t y) {
         uint32_t menuX = (g_fb.width - menuW) / 2;
         uint32_t menuY = tbY - menuH - 10;
 
-        bool runSysInfo = (x >= menuX + 188 && x <= menuX + 338 && y >= menuY + 54 && y <= menuY + 102);
+        bool runHello   = (x >= menuX + 20  && x <= menuX + 170 && y >= menuY + 54 && y <= menuY + 102);
+        bool runPs      = (x >= menuX + 188 && x <= menuX + 338 && y >= menuY + 54 && y <= menuY + 102);
         bool runMemInfo = (x >= menuX + 20  && x <= menuX + 170 && y >= menuY + 114 && y <= menuY + 162);
         bool runReboot  = (x >= menuX + 188 && x <= menuX + 338 && y >= menuY + 114 && y <= menuY + 162);
 
@@ -267,8 +358,10 @@ void desktop_handle_click(uint32_t x, uint32_t y) {
         console_clear();
         if (runReboot) {
             run_command_str("reboot");
-        } else if (runSysInfo) {
-            run_command_str("sysinfo");
+        } else if (runHello) {
+            run_command_str("run hello.exe");
+        } else if (runPs) {
+            run_command_str("ps");
         } else if (runMemInfo) {
             run_command_str("meminfo");
         }
@@ -285,9 +378,9 @@ void keyboard_init(const FramebufferInfo& fb) {
     console_clear();
     console_print("BriansSoftwareWindows11 Pro [Kernel v0.1.0 - x86_64 Long Mode]\n");
     console_print("(c) 2026 Brian Croner / Brians Software. Licensed under GNU AGPL-3.0-or-later.\n\n");
-    console_print("[OK] 1280x720x32bpp Linear Framebuffer + 8x16 Bitmap Font Active\n");
-    console_print("[OK] PMM Page Allocator & kmalloc Heap Initialized\n");
-    console_print("[OK] PS/2 Keyboard (IRQ1) & Mouse (IRQ12) Ready. Click Start or type 'help'.\n\n");
+    console_print("[OK] RAMFS mounted at C:\\ (README.txt, hello.exe preloaded)\n");
+    console_print("[OK] PE32+ Loader & Round-Robin Task Scheduler Active\n");
+    console_print("[OK] Type 'dir', 'run hello.exe', 'ps', or click Start.\n\n");
     print_prompt();
 }
 
