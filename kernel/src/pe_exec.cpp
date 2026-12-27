@@ -4,6 +4,7 @@
 #include "pe_exec.hpp"
 #include "ramfs.hpp"
 #include "pmm.hpp"
+#include "usermode.hpp"
 #include "keyboard.hpp"
 
 namespace {
@@ -85,18 +86,6 @@ struct ImportDesc {
 };
 #pragma pack(pop)
 
-extern "C" __attribute__((ms_abi)) void win32_WriteConsoleText(const char* text) {
-    if (text) {
-        BriansKernel::console_print(text);
-    }
-}
-
-extern "C" __attribute__((ms_abi)) uint64_t win32_GetTickCount64() {
-    uint32_t lo, hi;
-    asm volatile("rdtsc" : "=a"(lo), "=d"(hi));
-    return (static_cast<uint64_t>(hi) << 32) | lo;
-}
-
 bool str_eq(const char* a, const char* b) {
     size_t i = 0;
     while (a[i] != '\0' && b[i] != '\0') {
@@ -117,12 +106,28 @@ void mem_copy(void* dst, const void* src, size_t n) {
     for (size_t i = 0; i < n; ++i) d[i] = s[i];
 }
 
-uint64_t resolve_win32_symbol(const char* funcName) {
+// Emits a Ring-3 (CPL=3) Microsoft x64 ABI -> Linux/Kernel SYSCALL bridge stub into thunkBuf
+uint64_t build_ring3_thunk(uint8_t* thunkBuf, size_t& offset, const char* funcName) {
+    uint64_t entryAddr = reinterpret_cast<uint64_t>(thunkBuf + offset);
     if (str_eq(funcName, "WriteConsoleText")) {
-        return reinterpret_cast<uint64_t>(&win32_WriteConsoleText);
+        // MS x64 ABI passes arg1 in RCX; SYSCALL expects syscall_num=1 in RAX, arg1 in RDI
+        //   mov rdi, rcx             (48 89 CF)
+        //   mov eax, 1               (B8 01 00 00 00)
+        //   syscall                  (0F 05)
+        //   ret                      (C3)
+        uint8_t code[] = { 0x48, 0x89, 0xCF, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x0F, 0x05, 0xC3 };
+        mem_copy(thunkBuf + offset, code, sizeof(code));
+        offset += 16;
+        return entryAddr;
     }
-    if (str_eq(funcName, "GetTickCount64")) {
-        return reinterpret_cast<uint64_t>(&win32_GetTickCount64);
+    if (str_eq(funcName, "ExitProcess")) {
+        //   mov rdi, rcx             (48 89 CF)
+        //   xor eax, eax             (31 C0) -> SYS_EXIT = 0
+        //   syscall                  (0F 05)
+        uint8_t code[] = { 0x48, 0x89, 0xCF, 0x31, 0xC0, 0x0F, 0x05 };
+        mem_copy(thunkBuf + offset, code, sizeof(code));
+        offset += 16;
+        return entryAddr;
     }
     return 0;
 }
@@ -180,26 +185,35 @@ void pe_install_sample_exe() {
     secRdata->PointerToRawData = 0x400;
     secRdata->Characteristics = 0x40000040;
 
+    // Import Directory + 2 IAT slots (WriteConsoleText, ExitProcess)
     auto* imp = reinterpret_cast<ImportDesc*>(buf + 0x400);
     imp->OriginalFirstThunk = 0x2030;
-    imp->Name = 0x2040;
+    imp->Name = 0x2048;
     imp->FirstThunk = 0x2030;
 
-    *reinterpret_cast<uint64_t*>(buf + 0x430) = 0x2050;
-    mem_copy(buf + 0x440, "kernel32.dll", 13);
-    mem_copy(buf + 0x452, "WriteConsoleText", 17);
+    *reinterpret_cast<uint64_t*>(buf + 0x430) = 0x2058; // IAT[0] -> WriteConsoleText
+    *reinterpret_cast<uint64_t*>(buf + 0x438) = 0x2070; // IAT[1] -> ExitProcess
+    mem_copy(buf + 0x448, "kernel32.dll", 13);
+    mem_copy(buf + 0x45A, "WriteConsoleText", 17);
+    mem_copy(buf + 0x472, "ExitProcess", 12);
 
-    const char* msg = "[hello.exe PE32+] Executed native x86_64 Win32 binary via kernel IAT!\n";
+    const char* msg = "[hello.exe @ CPL=3] Running in Ring-3 User Space via SYSCALL/SYSRET!\n";
     size_t msgLen = 0;
     while (msg[msgLen] != '\0') ++msgLen;
-    mem_copy(buf + 0x470, msg, msgLen + 1);
+    mem_copy(buf + 0x488, msg, msgLen + 1);
 
+    // .text @ RVA 0x1000 (Ring-3 User Mode code):
+    //   sub rsp, 0x28                 (48 83 EC 28)
+    //   lea rcx, [rip + 0x107D]       (48 8D 0D 7D 10 00 00) -> RVA 0x2088 (msg)
+    //   call qword ptr [rip + 0x101E] (FF 15 1E 10 00 00)    -> IAT[0] (WriteConsoleText)
+    //   xor ecx, ecx                  (31 C9)
+    //   call qword ptr [rip + 0x101E] (FF 15 1E 10 00 00)    -> IAT[1] (ExitProcess)
     uint8_t code[] = {
         0x48, 0x83, 0xEC, 0x28,
-        0x48, 0x8D, 0x0D, 0x65, 0x10, 0x00, 0x00,
+        0x48, 0x8D, 0x0D, 0x7D, 0x10, 0x00, 0x00,
         0xFF, 0x15, 0x1E, 0x10, 0x00, 0x00,
-        0x48, 0x83, 0xC4, 0x28,
-        0xC3
+        0x31, 0xC9,
+        0xFF, 0x15, 0x1E, 0x10, 0x00, 0x00
     };
     mem_copy(buf + 0x200, code, sizeof(code));
 
@@ -208,36 +222,25 @@ void pe_install_sample_exe() {
 }
 
 bool pe_execute_buffer(const uint8_t* imageData, size_t imageSize) {
-    if (!imageData || imageSize < sizeof(DosHeader)) {
-        console_print("[PE32+ Error] File too small.\n");
-        return false;
-    }
+    if (!imageData || imageSize < sizeof(DosHeader)) return false;
 
     const auto* dos = reinterpret_cast<const DosHeader*>(imageData);
-    if (dos->e_magic != 0x5A4D) {
-        console_print("[PE32+ Error] Missing MZ header.\n");
-        return false;
-    }
+    if (dos->e_magic != 0x5A4D) return false;
 
     uint32_t peSig = *reinterpret_cast<const uint32_t*>(imageData + dos->e_lfanew);
-    if (peSig != 0x00004550) {
-        console_print("[PE32+ Error] Missing PE\\0\\0 signature.\n");
-        return false;
-    }
+    if (peSig != 0x00004550) return false;
 
     const auto* fh = reinterpret_cast<const FileHeader*>(imageData + dos->e_lfanew + 4);
     const auto* opt = reinterpret_cast<const OptionalHeader64*>(imageData + dos->e_lfanew + 4 + sizeof(FileHeader));
-    if (fh->Machine != 0x8664 || opt->Magic != 0x020B) {
-        console_print("[PE32+ Error] Only x86_64 PE32+ binaries are supported.\n");
-        return false;
-    }
+    if (fh->Machine != 0x8664 || opt->Magic != 0x020B) return false;
 
     auto* mappedBase = static_cast<uint8_t*>(kmalloc(opt->SizeOfImage));
-    if (!mappedBase) {
-        console_print("[PE32+ Error] Out of memory mapping PE image.\n");
-        return false;
-    }
+    auto* thunkPage  = static_cast<uint8_t*>(kmalloc(4096));
+    auto* userStack  = static_cast<uint8_t*>(kmalloc(8192));
+    if (!mappedBase || !thunkPage || !userStack) return false;
+
     mem_zero(mappedBase, opt->SizeOfImage);
+    mem_zero(thunkPage, 4096);
 
     size_t secOff = dos->e_lfanew + 4 + sizeof(FileHeader) + fh->SizeOfOptionalHeader;
     const auto* sections = reinterpret_cast<const SectionHeader*>(imageData + secOff);
@@ -250,37 +253,37 @@ bool pe_execute_buffer(const uint8_t* imageData, size_t imageSize) {
         }
     }
 
+    size_t thunkOff = 0;
     if (opt->NumberOfRvaAndSizes > 1 && opt->DataDirectory[1].VirtualAddress != 0) {
         auto* imp = reinterpret_cast<ImportDesc*>(mappedBase + opt->DataDirectory[1].VirtualAddress);
         while (imp->Name != 0 && imp->FirstThunk != 0) {
-            const char* dllName = reinterpret_cast<const char*>(mappedBase + imp->Name);
-            console_print("[PE32+] Binding IAT imports from ");
-            console_print(dllName);
-            console_print("...\n");
-
             auto* thunk = reinterpret_cast<uint64_t*>(mappedBase + imp->FirstThunk);
             while (*thunk != 0) {
                 uint64_t hintNameRva = *thunk & 0x7FFFFFFFULL;
                 const char* funcName = reinterpret_cast<const char*>(mappedBase + hintNameRva + 2);
-                uint64_t resolvedAddr = resolve_win32_symbol(funcName);
-                if (resolvedAddr == 0) {
-                    console_print("[PE32+ Error] Unresolved symbol: ");
+                uint64_t bridge = build_ring3_thunk(thunkPage, thunkOff, funcName);
+                if (bridge == 0) {
+                    console_print("[PE32+ Error] Unresolved Ring-3 import: ");
                     console_print(funcName);
                     console_putchar('\n');
+                    kfree(userStack);
+                    kfree(thunkPage);
                     kfree(mappedBase);
                     return false;
                 }
-                *thunk = resolvedAddr;
+                *thunk = bridge;
                 ++thunk;
             }
             ++imp;
         }
     }
 
-    using EntryPointFn = void (__attribute__((ms_abi)) *)();
-    auto entry = reinterpret_cast<EntryPointFn>(mappedBase + opt->AddressOfEntryPoint);
-    entry();
+    uint64_t userRip = reinterpret_cast<uint64_t>(mappedBase + opt->AddressOfEntryPoint);
+    uint64_t userRsp = reinterpret_cast<uint64_t>(userStack + 8192);
+    usermode_exec_entry(userRip, userRsp);
 
+    kfree(userStack);
+    kfree(thunkPage);
     kfree(mappedBase);
     return true;
 }

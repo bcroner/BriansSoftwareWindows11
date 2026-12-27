@@ -8,5 +8,6 @@ namespace BriansKernel {
 
 void usermode_init();
 void usermode_run_ring3_demo();
+void usermode_exec_entry(uint64_t userRip, uint64_t userRsp);
 
 } // namespace BriansKernel

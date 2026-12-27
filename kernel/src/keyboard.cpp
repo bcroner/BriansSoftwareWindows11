@@ -9,25 +9,24 @@
 #include "scheduler.hpp"
 #include "usermode.hpp"
 #include "ata.hpp"
-#include "explorer.hpp"
+#include "fat32.hpp"
+#include "compositor.hpp"
 #include <stddef.h>
 
 namespace {
 
 BriansKernel::FramebufferInfo g_fb{};
 
-constexpr uint32_t TERM_X = (1280 - 760) / 2 + 16;
-constexpr uint32_t TERM_Y = (720 - 460) / 2 - 20 + 48;
-constexpr size_t   TERM_COLS = 90;
-constexpr size_t   TERM_ROWS = 24;
+constexpr size_t   TERM_COLS = 78;
+constexpr size_t   TERM_ROWS = 22;
 constexpr uint32_t FG_COLOR = 0xFFE2E8F0;
 constexpr uint32_t BG_COLOR = 0xFF0F172A;
 
+char   g_textGrid[TERM_ROWS][TERM_COLS];
 size_t g_cursorRow = 0;
 size_t g_cursorCol = 0;
 size_t g_promptLen = 5;
 bool   g_shiftDown = false;
-bool   g_startMenuOpen = false;
 uint64_t g_ticks = 0;
 
 constexpr size_t CMD_BUF_SIZE = 128;
@@ -85,9 +84,11 @@ void print_u64(uint64_t val) {
 }
 
 void draw_cursor(bool visible) {
-    if (!g_fb.available || g_startMenuOpen || BriansKernel::explorer_is_open()) return;
-    uint32_t px = TERM_X + static_cast<uint32_t>(g_cursorCol) * 8;
-    uint32_t py = TERM_Y + static_cast<uint32_t>(g_cursorRow) * 16 + 13;
+    if (!g_fb.available || !BriansKernel::compositor_is_terminal_visible()) return;
+    uint32_t tx, ty, tw, th;
+    BriansKernel::compositor_get_terminal_rect(tx, ty, tw, th);
+    uint32_t px = tx + static_cast<uint32_t>(g_cursorCol) * 8;
+    uint32_t py = ty + static_cast<uint32_t>(g_cursorRow) * 16 + 13;
     BriansKernel::fb_fill_rect(g_fb, px, py, 8, 2, visible ? 0xFF38B6FF : BG_COLOR);
 }
 
@@ -123,64 +124,54 @@ void handle_echo_command(const char* args) {
 
     const char* fileName = args + redirectIdx + 1;
     while (*fileName == ' ') ++fileName;
-    if (*fileName == '\0') {
-        BriansKernel::console_print("Syntax error: missing target filename.\n");
-        return;
-    }
+    if (*fileName == '\0') return;
 
     if (BriansKernel::ramfs_write_file(BriansKernel::ramfs_cwd(), fileName, textBuf, static_cast<size_t>(tLen + 1))) {
-        BriansKernel::console_print("Wrote file: ");
+        BriansKernel::console_print("Wrote RAMFS file: ");
         BriansKernel::console_print(fileName);
         BriansKernel::console_putchar('\n');
+        BriansKernel::compositor_render_all();
     }
 }
 
 void run_command_str(const char* cmd) {
     if (str_eq(cmd, "help")) {
-        BriansKernel::console_print("Commands: help, ver, sysinfo, meminfo, ps, dir, cd, mkdir, type, echo, run, ring3test, diskinfo, disksave, diskload, explorer, cls, reboot\n");
+        BriansKernel::console_print("Commands: help, ver, sysinfo, meminfo, ps, dir, cd, mkdir, type, echo, run, ring3test, fat32dir, fat32save, fat32read, cls, reboot\n");
     } else if (str_eq(cmd, "ver")) {
         BriansKernel::console_print("BriansSoftwareWindows11 Pro [Version 0.1.0-AGPLv3]\n");
     } else if (str_eq(cmd, "sysinfo")) {
-        BriansKernel::console_print("Arch: x86_64 Long Mode | CPL=3 SYSCALL/SYSRET | ATA PIO | RAMFS + PE32+\n");
+        BriansKernel::console_print("Arch: x86_64 Long Mode | Ring-3 PE32+ | FAT32 ATA | Multi-Window Compositor\n");
     } else if (str_eq(cmd, "meminfo")) {
         BriansKernel::MemoryStats st = BriansKernel::pmm_get_stats();
         BriansKernel::console_print("RAM Total: ");
         print_u64(st.totalBytes / (1024 * 1024));
         BriansKernel::console_print(" MiB | Free: ");
         print_u64(st.freeBytes / (1024 * 1024));
-        BriansKernel::console_print(" MiB | Heap Used: ");
+        BriansKernel::console_print(" MiB | Heap: ");
         print_u64(st.heapAllocatedBytes);
         BriansKernel::console_print(" B\n");
     } else if (str_eq(cmd, "ps")) {
         BriansKernel::scheduler_print_tasks();
     } else if (str_eq(cmd, "ring3test")) {
         BriansKernel::usermode_run_ring3_demo();
-    } else if (str_eq(cmd, "explorer")) {
-        BriansKernel::explorer_open(g_fb);
-        BriansKernel::mouse_redraw_cursor();
-    } else if (str_eq(cmd, "diskinfo")) {
-        BriansKernel::console_print(BriansKernel::ata_is_present()
-            ? "[ATA] Primary Master Disk detected (28-bit LBA PIO active).\n"
-            : "[ATA] No primary ATA hard disk attached.\n");
-    } else if (str_starts_with(cmd, "disksave ")) {
-        BriansKernel::VfsNode* f = BriansKernel::ramfs_find_child(BriansKernel::ramfs_cwd(), cmd + 9);
+    } else if (str_eq(cmd, "fat32dir")) {
+        BriansKernel::fat32_list_root();
+    } else if (str_starts_with(cmd, "fat32save ")) {
+        BriansKernel::VfsNode* f = BriansKernel::ramfs_find_child(BriansKernel::ramfs_cwd(), cmd + 10);
         if (f && !f->isDirectory && f->data &&
-            BriansKernel::ata_save_named_file(f->name, f->data, static_cast<uint32_t>(f->size))) {
-            BriansKernel::console_print("[ATA] Saved file to persistent virtual disk!\n");
+            BriansKernel::fat32_write_file_83(f->name, f->data, static_cast<uint32_t>(f->size))) {
+            BriansKernel::console_print("[FAT32] Wrote 8.3 file to disk.img!\n");
         } else {
-            BriansKernel::console_print("[ATA] Failed to save file to disk.\n");
+            BriansKernel::console_print("[FAT32] Write failed (ensure <= 512B and 8.3 name).\n");
         }
-    } else if (str_eq(cmd, "diskload")) {
-        char nameBuf[64] = {};
-        uint8_t fileBuf[4096] = {};
-        uint32_t fileSize = 0;
-        if (BriansKernel::ata_load_named_file(nameBuf, sizeof(nameBuf), fileBuf, sizeof(fileBuf), &fileSize)) {
-            BriansKernel::ramfs_write_file(BriansKernel::ramfs_cwd(), nameBuf, fileBuf, fileSize);
-            BriansKernel::console_print("[ATA] Restored from disk: ");
-            BriansKernel::console_print(nameBuf);
-            BriansKernel::console_putchar('\n');
+    } else if (str_starts_with(cmd, "fat32read ")) {
+        uint8_t buf[516] = {};
+        uint32_t sz = 0;
+        if (BriansKernel::fat32_read_file_83(cmd + 10, buf, 512, &sz)) {
+            buf[sz] = '\0';
+            BriansKernel::console_print(reinterpret_cast<const char*>(buf));
         } else {
-            BriansKernel::console_print("[ATA] No persistent file found on disk.\n");
+            BriansKernel::console_print("[FAT32] File not found on disk.img.\n");
         }
     } else if (str_eq(cmd, "dir")) {
         BriansKernel::VfsNode* dir = BriansKernel::ramfs_cwd();
@@ -197,12 +188,15 @@ void run_command_str(const char* cmd) {
             child = child->nextSibling;
         }
     } else if (str_starts_with(cmd, "cd ")) {
-        if (!BriansKernel::ramfs_cd(cmd + 3)) {
-            BriansKernel::console_print("The system cannot find the path specified.\n");
+        if (BriansKernel::ramfs_cd(cmd + 3)) {
+            BriansKernel::compositor_render_all();
+        } else {
+            BriansKernel::console_print("Path not found.\n");
         }
     } else if (str_starts_with(cmd, "mkdir ")) {
         if (BriansKernel::ramfs_mkdir(BriansKernel::ramfs_cwd(), cmd + 6)) {
             BriansKernel::console_print("Directory created.\n");
+            BriansKernel::compositor_render_all();
         }
     } else if (str_starts_with(cmd, "type ")) {
         BriansKernel::VfsNode* f = BriansKernel::ramfs_find_child(BriansKernel::ramfs_cwd(), cmd + 5);
@@ -218,7 +212,7 @@ void run_command_str(const char* cmd) {
         if (exe && !exe->isDirectory && exe->data) {
             BriansKernel::pe_execute_buffer(exe->data, exe->size);
         } else {
-            BriansKernel::console_print("Executable not found in current directory.\n");
+            BriansKernel::console_print("Executable not found.\n");
         }
     } else if (str_eq(cmd, "cls")) {
         BriansKernel::console_clear();
@@ -227,37 +221,8 @@ void run_command_str(const char* cmd) {
     } else {
         BriansKernel::console_print("Unknown command: '");
         BriansKernel::console_print(cmd);
-        BriansKernel::console_print("'. Type 'help'.\n");
+        BriansKernel::console_print("'.\n");
     }
-}
-
-void render_start_menu_popup() {
-    if (!g_fb.available) return;
-    uint32_t menuW = 360;
-    uint32_t menuH = 300;
-    uint32_t menuX = (g_fb.width - menuW) / 2;
-    uint32_t menuY = g_fb.height - 48 - menuH - 10;
-
-    BriansKernel::fb_fill_rect(g_fb, menuX - 2, menuY - 2, menuW + 4, menuH + 4, 0xFF38B6FF);
-    BriansKernel::fb_fill_rect(g_fb, menuX, menuY, menuW, menuH, 0xFF141E30);
-
-    BriansKernel::fb_draw_string(g_fb, menuX + 18, menuY + 16, "BriansSoftwareWindows11 Start", 0xFFF8FAFC, 0xFF141E30);
-    BriansKernel::fb_fill_rect(g_fb, menuX + 16, menuY + 38, menuW - 32, 2, 0xFF334155);
-
-    BriansKernel::fb_fill_rect(g_fb, menuX + 20, menuY + 54, 150, 48, 0xFF1E293B);
-    BriansKernel::fb_draw_string(g_fb, menuX + 32, menuY + 70, "Run hello.exe", 0xFF38B6FF, 0xFF1E293B);
-
-    BriansKernel::fb_fill_rect(g_fb, menuX + 188, menuY + 54, 150, 48, 0xFF1E293B);
-    BriansKernel::fb_draw_string(g_fb, menuX + 200, menuY + 70, "Ring-3 Test", 0xFF2EC4B6, 0xFF1E293B);
-
-    BriansKernel::fb_fill_rect(g_fb, menuX + 20, menuY + 114, 150, 48, 0xFF1E293B);
-    BriansKernel::fb_draw_string(g_fb, menuX + 32, menuY + 130, "File Explorer", 0xFFFFB703, 0xFF1E293B);
-
-    BriansKernel::fb_fill_rect(g_fb, menuX + 188, menuY + 114, 150, 48, 0xFF3F1D2E);
-    BriansKernel::fb_draw_string(g_fb, menuX + 200, menuY + 130, "Reboot", 0xFFFCA5A5, 0xFF3F1D2E);
-
-    BriansKernel::fb_fill_rect(g_fb, menuX + 16, menuY + menuH - 44, menuW - 32, 1, 0xFF334155);
-    BriansKernel::fb_draw_string(g_fb, menuX + 18, menuY + menuH - 30, "Admin | GNU AGPL-3.0-or-later", 0xFF94A3B8, 0xFF141E30);
 }
 
 void execute_command() {
@@ -267,9 +232,7 @@ void execute_command() {
         run_command_str(g_cmdBuf);
     }
     g_cmdLen = 0;
-    if (!BriansKernel::explorer_is_open()) {
-        print_prompt();
-    }
+    print_prompt();
 }
 
 constexpr char SCANCODE_MAP[128] = {
@@ -292,9 +255,32 @@ constexpr char SCANCODE_SHIFT_MAP[128] = {
 
 namespace BriansKernel {
 
+void console_redraw_buffer() {
+    if (!g_fb.available || !compositor_is_terminal_visible()) return;
+    uint32_t tx, ty, tw, th;
+    compositor_get_terminal_rect(tx, ty, tw, th);
+    for (size_t r = 0; r < TERM_ROWS; ++r) {
+        for (size_t c = 0; c < TERM_COLS; ++c) {
+            char ch = g_textGrid[r][c];
+            if (ch >= ' ' && ch <= '~') {
+                fb_draw_char(g_fb, tx + static_cast<uint32_t>(c) * 8,
+                             ty + static_cast<uint32_t>(r) * 16, ch, FG_COLOR, BG_COLOR);
+            }
+        }
+    }
+    draw_cursor(true);
+}
+
 void console_clear() {
-    if (g_fb.available) {
-        fb_fill_rect(g_fb, TERM_X - 8, TERM_Y - 4, TERM_COLS * 8 + 16, TERM_ROWS * 16 + 8, BG_COLOR);
+    for (size_t r = 0; r < TERM_ROWS; ++r) {
+        for (size_t c = 0; c < TERM_COLS; ++c) {
+            g_textGrid[r][c] = ' ';
+        }
+    }
+    if (g_fb.available && compositor_is_terminal_visible()) {
+        uint32_t tx, ty, tw, th;
+        compositor_get_terminal_rect(tx, ty, tw, th);
+        fb_fill_rect(g_fb, tx - 4, ty - 2, tw, th, BG_COLOR);
     }
     g_cursorRow = 0;
     g_cursorCol = 0;
@@ -302,31 +288,36 @@ void console_clear() {
 }
 
 void console_putchar(char c) {
-    if (explorer_is_open()) return;
     draw_cursor(false);
+
+    uint32_t tx = 0, ty = 0, tw = 0, th = 0;
+    bool vis = g_fb.available && compositor_is_terminal_visible();
+    if (vis) compositor_get_terminal_rect(tx, ty, tw, th);
 
     if (c == '\n') {
         g_cursorCol = 0;
         ++g_cursorRow;
-        if (g_cursorRow >= TERM_ROWS) {
-            console_clear();
-        }
+        if (g_cursorRow >= TERM_ROWS) console_clear();
     } else if (c == '\b') {
         if (g_cursorCol > g_promptLen) {
             --g_cursorCol;
-            fb_draw_char(g_fb, TERM_X + static_cast<uint32_t>(g_cursorCol) * 8,
-                         TERM_Y + static_cast<uint32_t>(g_cursorRow) * 16, ' ', FG_COLOR, BG_COLOR);
+            g_textGrid[g_cursorRow][g_cursorCol] = ' ';
+            if (vis) {
+                fb_draw_char(g_fb, tx + static_cast<uint32_t>(g_cursorCol) * 8,
+                             ty + static_cast<uint32_t>(g_cursorRow) * 16, ' ', FG_COLOR, BG_COLOR);
+            }
         }
     } else {
-        fb_draw_char(g_fb, TERM_X + static_cast<uint32_t>(g_cursorCol) * 8,
-                     TERM_Y + static_cast<uint32_t>(g_cursorRow) * 16, c, FG_COLOR, BG_COLOR);
+        g_textGrid[g_cursorRow][g_cursorCol] = c;
+        if (vis) {
+            fb_draw_char(g_fb, tx + static_cast<uint32_t>(g_cursorCol) * 8,
+                         ty + static_cast<uint32_t>(g_cursorRow) * 16, c, FG_COLOR, BG_COLOR);
+        }
         ++g_cursorCol;
         if (g_cursorCol >= TERM_COLS) {
             g_cursorCol = 0;
             ++g_cursorRow;
-            if (g_cursorRow >= TERM_ROWS) {
-                console_clear();
-            }
+            if (g_cursorRow >= TERM_ROWS) console_clear();
         }
     }
 
@@ -359,72 +350,7 @@ void desktop_tick_timer() {
 }
 
 void desktop_handle_click(uint32_t x, uint32_t y) {
-    if (!g_fb.available) return;
-
-    uint32_t tbY = g_fb.height - 48;
-    uint32_t startX = (g_fb.width / 2) - 80;
-
-    // Gold File Explorer taskbar icon (startX + 38 .. startX + 60)
-    if (y >= tbY && x >= startX + 34 && x <= startX + 64) {
-        g_startMenuOpen = false;
-        if (explorer_is_open()) {
-            explorer_close(g_fb);
-        } else {
-            explorer_open(g_fb);
-        }
-        mouse_redraw_cursor();
-        return;
-    }
-
-    // Start button on taskbar
-    if (y >= tbY && x >= startX - 8 && x <= startX + 30) {
-        g_startMenuOpen = !g_startMenuOpen;
-        if (g_startMenuOpen) {
-            render_start_menu_popup();
-        } else {
-            fb_draw_desktop_scene(g_fb);
-            console_clear();
-            print_prompt();
-        }
-        mouse_redraw_cursor();
-        return;
-    }
-
-    if (g_startMenuOpen) {
-        uint32_t menuW = 360;
-        uint32_t menuH = 300;
-        uint32_t menuX = (g_fb.width - menuW) / 2;
-        uint32_t menuY = tbY - menuH - 10;
-
-        bool runHello    = (x >= menuX + 20  && x <= menuX + 170 && y >= menuY + 54 && y <= menuY + 102);
-        bool runRing3    = (x >= menuX + 188 && x <= menuX + 338 && y >= menuY + 54 && y <= menuY + 102);
-        bool openExp     = (x >= menuX + 20  && x <= menuX + 170 && y >= menuY + 114 && y <= menuY + 162);
-        bool runReboot   = (x >= menuX + 188 && x <= menuX + 338 && y >= menuY + 114 && y <= menuY + 162);
-
-        g_startMenuOpen = false;
-        if (openExp) {
-            explorer_open(g_fb);
-            mouse_redraw_cursor();
-            return;
-        }
-
-        fb_draw_desktop_scene(g_fb);
-        console_clear();
-        if (runReboot) {
-            run_command_str("reboot");
-        } else if (runHello) {
-            run_command_str("run hello.exe");
-        } else if (runRing3) {
-            run_command_str("ring3test");
-        }
-        print_prompt();
-        mouse_redraw_cursor();
-        return;
-    }
-
-    if (explorer_handle_click(g_fb, x, y)) {
-        mouse_redraw_cursor();
-    }
+    compositor_on_mouse_down(x, y);
 }
 
 void keyboard_init(const FramebufferInfo& fb) {
@@ -434,10 +360,10 @@ void keyboard_init(const FramebufferInfo& fb) {
     }
     console_clear();
     console_print("BriansSoftwareWindows11 Pro [Kernel v0.1.0 - x86_64 Long Mode]\n");
-    console_print("(c) 2026 Brian Croner / Brians Software. Licensed under GNU AGPL-3.0-or-later.\n\n");
-    console_print("[OK] Ring-3 User Mode (SYSCALL/SYSRET) & TSS Active\n");
-    console_print("[OK] ATA PIO Primary Master Disk & RAMFS Mounted at C:\\\n");
-    console_print("[OK] Type 'ring3test', 'disksave README.txt', 'explorer', or click gold icon.\n\n");
+    console_print("(c) 2026 Brian Croner / Brians Software (GNU AGPL-3.0-or-later)\n\n");
+    console_print("[OK] Ring-3 User Space PE32+ Loader ('run hello.exe')\n");
+    console_print("[OK] True FAT32 Filesystem Mounted on Primary ATA Disk ('fat32dir')\n");
+    console_print("[OK] Multi-Window Compositor Active (Drag title bars or click Explorer)\n\n");
     print_prompt();
 }
 
@@ -453,8 +379,6 @@ void keyboard_handle_irq() {
         return;
     }
     if (scancode & 0x80) return;
-
-    if (explorer_is_open()) return;
 
     if (scancode < 128) {
         char ch = g_shiftDown ? SCANCODE_SHIFT_MAP[scancode] : SCANCODE_MAP[scancode];

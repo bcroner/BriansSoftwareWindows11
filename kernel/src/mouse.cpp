@@ -3,6 +3,7 @@
 
 #include "mouse.hpp"
 #include "keyboard.hpp"
+#include "compositor.hpp"
 
 namespace {
 
@@ -21,7 +22,6 @@ constexpr uint32_t CURSOR_H = 18;
 uint32_t g_savedBg[CURSOR_W * CURSOR_H];
 bool g_hasSavedBg = false;
 
-// 12x18 Windows-style arrow cursor (0 = transparent, 1 = black outline, 2 = white fill)
 constexpr uint8_t CURSOR_BITMAP[CURSOR_H][CURSOR_W] = {
     {1,0,0,0,0,0,0,0,0,0,0,0},
     {1,1,0,0,0,0,0,0,0,0,0,0},
@@ -130,11 +130,9 @@ void mouse_init(const FramebufferInfo& fb) {
         g_mouseY = static_cast<int32_t>(fb.height / 2);
     }
 
-    // Enable auxiliary PS/2 mouse device on 8042 controller
     mouse_wait_write();
     outb(0x64, 0xA8);
 
-    // Enable IRQ12 in Compaq status byte
     mouse_wait_write();
     outb(0x64, 0x20);
     mouse_wait_read();
@@ -144,7 +142,6 @@ void mouse_init(const FramebufferInfo& fb) {
     mouse_wait_write();
     outb(0x60, status);
 
-    // Set defaults & enable packet streaming
     mouse_write(0xF6);
     (void)mouse_read();
     mouse_write(0xF4);
@@ -163,9 +160,7 @@ void mouse_handle_irq() {
     if ((status & 0x20) == 0) return;
 
     uint8_t data = inb(0x60);
-    if (g_packetIdx == 0 && (data & 0x08) == 0) {
-        return; // Sync alignment bit
-    }
+    if (g_packetIdx == 0 && (data & 0x08) == 0) return;
 
     g_packet[g_packetIdx++] = data;
     if (g_packetIdx < 3) return;
@@ -178,7 +173,7 @@ void mouse_handle_irq() {
     restore_bg();
 
     g_mouseX += dx;
-    g_mouseY -= dy; // PS/2 Y axis is inverted relative to screen coordinates
+    g_mouseY -= dy;
 
     int32_t maxX = g_fb.available ? static_cast<int32_t>(g_fb.width - CURSOR_W) : 1260;
     int32_t maxY = g_fb.available ? static_cast<int32_t>(g_fb.height - CURSOR_H) : 700;
@@ -188,9 +183,14 @@ void mouse_handle_irq() {
     if (g_mouseX > maxX) g_mouseX = maxX;
     if (g_mouseY > maxY) g_mouseY = maxY;
 
-    // Detect rising edge of Left Click for UI hit-testing
     if (leftClick && !g_prevButtons) {
-        desktop_handle_click(static_cast<uint32_t>(g_mouseX), static_cast<uint32_t>(g_mouseY));
+        compositor_on_mouse_down(static_cast<uint32_t>(g_mouseX), static_cast<uint32_t>(g_mouseY));
+        g_hasSavedBg = false;
+    } else if (leftClick && g_prevButtons) {
+        compositor_on_mouse_move(static_cast<uint32_t>(g_mouseX), static_cast<uint32_t>(g_mouseY), true);
+        g_hasSavedBg = false;
+    } else if (!leftClick && g_prevButtons) {
+        compositor_on_mouse_move(static_cast<uint32_t>(g_mouseX), static_cast<uint32_t>(g_mouseY), false);
     }
     g_prevButtons = leftClick;
 

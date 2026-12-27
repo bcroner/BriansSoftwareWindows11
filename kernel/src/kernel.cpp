@@ -10,6 +10,8 @@
 #include "scheduler.hpp"
 #include "usermode.hpp"
 #include "ata.hpp"
+#include "fat32.hpp"
+#include "compositor.hpp"
 #include "framebuffer.hpp"
 #include <stdint.h>
 #include <stddef.h>
@@ -66,21 +68,22 @@ extern "C" void kmain(uint32_t multiboot_magic, uint64_t multiboot_info_addr) {
     BriansKernel::pe_install_sample_exe();
     BriansKernel::scheduler_init();
 
-    if (BriansKernel::ata_init()) {
-        serial_print("[DISK] ATA Primary Master PIO disk detected.\n");
+    if (BriansKernel::ata_init() && BriansKernel::fat32_mount_or_format()) {
+        serial_print("[DISK] FAT32 Volume mounted on Primary ATA Master.\n");
     }
 
     BriansKernel::FramebufferInfo fb = BriansKernel::fb_init_from_multiboot2(multiboot_info_addr);
     if (fb.available) {
-        serial_print("[GFX]  Linear Framebuffer 1280x720x32bpp active!\n");
-        BriansKernel::fb_draw_desktop_scene(fb);
+        serial_print("[GFX]  1280x720x32bpp Multi-Window Compositor active!\n");
+        BriansKernel::compositor_init(fb);
+        BriansKernel::compositor_render_all();
     }
 
     BriansKernel::idt_init();
     BriansKernel::keyboard_init(fb);
     BriansKernel::mouse_init(fb);
 
-    serial_print("[INIT] Ring-3 SYSCALL, ATA PIO, File Explorer & Shell active.\n");
+    serial_print("[INIT] Ring-3 PE32+, FAT32, and Multi-Window Desktop active.\n");
 
     while (true) {
         BriansKernel::scheduler_yield();

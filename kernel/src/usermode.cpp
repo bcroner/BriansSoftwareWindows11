@@ -176,3 +176,17 @@ void usermode_run_ring3_demo() {
 }
 
 } // namespace BriansKernel
+
+namespace BriansKernel {
+
+void usermode_enter_entry(uint64_t userRip, uint64_t userRsp) {
+    enter_ring3_trampoline(userRip, userRsp);
+}
+
+} // namespace BriansKernel
+
+namespace BriansKernel {
+void usermode_exec_entry(uint64_t userRip, uint64_t userRsp) {
+    enter_ring3_trampoline(userRip, userRsp);
+}
+} // namespace BriansKernel

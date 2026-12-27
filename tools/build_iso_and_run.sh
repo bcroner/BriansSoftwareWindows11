@@ -12,12 +12,11 @@ DISK_IMG="build/disk.img"
 
 mkdir -p "${ISO_ROOT}/boot/grub"
 
-# Create a 16 MiB persistent raw ATA disk image if it does not exist yet
 if [[ ! -f "${DISK_IMG}" ]]; then
     dd if=/dev/zero of="${DISK_IMG}" bs=1M count=16 status=none
 fi
 
-echo "[1/3] Compiling bare-metal x86_64 kernel + Ring-3 + ATA + File Explorer..."
+echo "[1/3] Compiling bare-metal x86_64 kernel + Ring-3 PE + FAT32 + Compositor..."
 CXXFLAGS="-std=c++20 -ffreestanding -O2 -Wall -Wextra -fno-exceptions -fno-rtti -mno-red-zone -Ikernel/include"
 
 ASM_SRCS=(
@@ -37,7 +36,8 @@ CPP_SRCS=(
     kernel/src/scheduler.cpp
     kernel/src/usermode.cpp
     kernel/src/ata.cpp
-    kernel/src/explorer.cpp
+    kernel/src/fat32.cpp
+    kernel/src/compositor.cpp
     kernel/src/framebuffer.cpp
     kernel/src/font8x16.cpp
 )

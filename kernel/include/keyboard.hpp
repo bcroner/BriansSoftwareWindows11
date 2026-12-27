@@ -15,5 +15,6 @@ void desktop_tick_timer();
 void console_putchar(char c);
 void console_print(const char* str);
 void console_clear();
+void console_redraw_buffer();
 
 } // namespace BriansKernel
