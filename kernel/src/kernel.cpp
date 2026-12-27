@@ -8,6 +8,8 @@
 #include "ramfs.hpp"
 #include "pe_exec.hpp"
 #include "scheduler.hpp"
+#include "usermode.hpp"
+#include "ata.hpp"
 #include "framebuffer.hpp"
 #include <stdint.h>
 #include <stddef.h>
@@ -59,9 +61,14 @@ extern "C" void kmain(uint32_t multiboot_magic, uint64_t multiboot_info_addr) {
     }
 
     BriansKernel::pmm_init(multiboot_info_addr);
+    BriansKernel::usermode_init();
     BriansKernel::ramfs_init();
     BriansKernel::pe_install_sample_exe();
     BriansKernel::scheduler_init();
+
+    if (BriansKernel::ata_init()) {
+        serial_print("[DISK] ATA Primary Master PIO disk detected.\n");
+    }
 
     BriansKernel::FramebufferInfo fb = BriansKernel::fb_init_from_multiboot2(multiboot_info_addr);
     if (fb.available) {
@@ -73,7 +80,7 @@ extern "C" void kmain(uint32_t multiboot_magic, uint64_t multiboot_info_addr) {
     BriansKernel::keyboard_init(fb);
     BriansKernel::mouse_init(fb);
 
-    serial_print("[INIT] RAMFS, PE32+ Loader, Task Scheduler & Desktop Shell active.\n");
+    serial_print("[INIT] Ring-3 SYSCALL, ATA PIO, File Explorer & Shell active.\n");
 
     while (true) {
         BriansKernel::scheduler_yield();

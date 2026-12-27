@@ -69,7 +69,7 @@ _start:
 
     // Link PML4[0] -> pdpt_table
     mov $pdpt_table, %eax
-    or $0x03, %eax
+    or $0x07, %eax
     mov %eax, pml4_table
 
     // Identity-map first 4 GiB using four 1 GiB-aligned Page Directories (2 MiB huge pages)
@@ -79,7 +79,7 @@ map_pdpt_loop:
     mov %ecx, %eax
     shl $12, %eax
     add $pd_tables, %eax
-    or $0x03, %eax
+    or $0x07, %eax
     mov %eax, pdpt_table(,%ecx,8)
     inc %ecx
     cmp $4, %ecx
@@ -89,7 +89,7 @@ map_pdpt_loop:
 map_pd_loop:
     mov %ecx, %eax
     shl $21, %eax
-    or $0x83, %eax
+    or $0x87, %eax
     mov %eax, pd_tables(,%ecx,8)
     inc %ecx
     cmp $2048, %ecx

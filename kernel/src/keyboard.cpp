@@ -7,6 +7,9 @@
 #include "ramfs.hpp"
 #include "pe_exec.hpp"
 #include "scheduler.hpp"
+#include "usermode.hpp"
+#include "ata.hpp"
+#include "explorer.hpp"
 #include <stddef.h>
 
 namespace {
@@ -82,7 +85,7 @@ void print_u64(uint64_t val) {
 }
 
 void draw_cursor(bool visible) {
-    if (!g_fb.available || g_startMenuOpen) return;
+    if (!g_fb.available || g_startMenuOpen || BriansKernel::explorer_is_open()) return;
     uint32_t px = TERM_X + static_cast<uint32_t>(g_cursorCol) * 8;
     uint32_t py = TERM_Y + static_cast<uint32_t>(g_cursorRow) * 16 + 13;
     BriansKernel::fb_fill_rect(g_fb, px, py, 8, 2, visible ? 0xFF38B6FF : BG_COLOR);
@@ -134,11 +137,11 @@ void handle_echo_command(const char* args) {
 
 void run_command_str(const char* cmd) {
     if (str_eq(cmd, "help")) {
-        BriansKernel::console_print("Commands: help, ver, sysinfo, meminfo, ps, dir, cd, mkdir, type, echo, run, cls, reboot\n");
+        BriansKernel::console_print("Commands: help, ver, sysinfo, meminfo, ps, dir, cd, mkdir, type, echo, run, ring3test, diskinfo, disksave, diskload, explorer, cls, reboot\n");
     } else if (str_eq(cmd, "ver")) {
         BriansKernel::console_print("BriansSoftwareWindows11 Pro [Version 0.1.0-AGPLv3]\n");
     } else if (str_eq(cmd, "sysinfo")) {
-        BriansKernel::console_print("Arch: x86_64 Long Mode | Display: 1280x720x32bpp | RAMFS + PE32+ + Scheduler Active\n");
+        BriansKernel::console_print("Arch: x86_64 Long Mode | CPL=3 SYSCALL/SYSRET | ATA PIO | RAMFS + PE32+\n");
     } else if (str_eq(cmd, "meminfo")) {
         BriansKernel::MemoryStats st = BriansKernel::pmm_get_stats();
         BriansKernel::console_print("RAM Total: ");
@@ -150,6 +153,35 @@ void run_command_str(const char* cmd) {
         BriansKernel::console_print(" B\n");
     } else if (str_eq(cmd, "ps")) {
         BriansKernel::scheduler_print_tasks();
+    } else if (str_eq(cmd, "ring3test")) {
+        BriansKernel::usermode_run_ring3_demo();
+    } else if (str_eq(cmd, "explorer")) {
+        BriansKernel::explorer_open(g_fb);
+        BriansKernel::mouse_redraw_cursor();
+    } else if (str_eq(cmd, "diskinfo")) {
+        BriansKernel::console_print(BriansKernel::ata_is_present()
+            ? "[ATA] Primary Master Disk detected (28-bit LBA PIO active).\n"
+            : "[ATA] No primary ATA hard disk attached.\n");
+    } else if (str_starts_with(cmd, "disksave ")) {
+        BriansKernel::VfsNode* f = BriansKernel::ramfs_find_child(BriansKernel::ramfs_cwd(), cmd + 9);
+        if (f && !f->isDirectory && f->data &&
+            BriansKernel::ata_save_named_file(f->name, f->data, static_cast<uint32_t>(f->size))) {
+            BriansKernel::console_print("[ATA] Saved file to persistent virtual disk!\n");
+        } else {
+            BriansKernel::console_print("[ATA] Failed to save file to disk.\n");
+        }
+    } else if (str_eq(cmd, "diskload")) {
+        char nameBuf[64] = {};
+        uint8_t fileBuf[4096] = {};
+        uint32_t fileSize = 0;
+        if (BriansKernel::ata_load_named_file(nameBuf, sizeof(nameBuf), fileBuf, sizeof(fileBuf), &fileSize)) {
+            BriansKernel::ramfs_write_file(BriansKernel::ramfs_cwd(), nameBuf, fileBuf, fileSize);
+            BriansKernel::console_print("[ATA] Restored from disk: ");
+            BriansKernel::console_print(nameBuf);
+            BriansKernel::console_putchar('\n');
+        } else {
+            BriansKernel::console_print("[ATA] No persistent file found on disk.\n");
+        }
     } else if (str_eq(cmd, "dir")) {
         BriansKernel::VfsNode* dir = BriansKernel::ramfs_cwd();
         BriansKernel::VfsNode* child = dir ? dir->firstChild : nullptr;
@@ -216,10 +248,10 @@ void render_start_menu_popup() {
     BriansKernel::fb_draw_string(g_fb, menuX + 32, menuY + 70, "Run hello.exe", 0xFF38B6FF, 0xFF1E293B);
 
     BriansKernel::fb_fill_rect(g_fb, menuX + 188, menuY + 54, 150, 48, 0xFF1E293B);
-    BriansKernel::fb_draw_string(g_fb, menuX + 200, menuY + 70, "Task List (ps)", 0xFF2EC4B6, 0xFF1E293B);
+    BriansKernel::fb_draw_string(g_fb, menuX + 200, menuY + 70, "Ring-3 Test", 0xFF2EC4B6, 0xFF1E293B);
 
     BriansKernel::fb_fill_rect(g_fb, menuX + 20, menuY + 114, 150, 48, 0xFF1E293B);
-    BriansKernel::fb_draw_string(g_fb, menuX + 32, menuY + 130, "MemInfo", 0xFFFFB703, 0xFF1E293B);
+    BriansKernel::fb_draw_string(g_fb, menuX + 32, menuY + 130, "File Explorer", 0xFFFFB703, 0xFF1E293B);
 
     BriansKernel::fb_fill_rect(g_fb, menuX + 188, menuY + 114, 150, 48, 0xFF3F1D2E);
     BriansKernel::fb_draw_string(g_fb, menuX + 200, menuY + 130, "Reboot", 0xFFFCA5A5, 0xFF3F1D2E);
@@ -235,7 +267,9 @@ void execute_command() {
         run_command_str(g_cmdBuf);
     }
     g_cmdLen = 0;
-    print_prompt();
+    if (!BriansKernel::explorer_is_open()) {
+        print_prompt();
+    }
 }
 
 constexpr char SCANCODE_MAP[128] = {
@@ -268,6 +302,7 @@ void console_clear() {
 }
 
 void console_putchar(char c) {
+    if (explorer_is_open()) return;
     draw_cursor(false);
 
     if (c == '\n') {
@@ -329,6 +364,19 @@ void desktop_handle_click(uint32_t x, uint32_t y) {
     uint32_t tbY = g_fb.height - 48;
     uint32_t startX = (g_fb.width / 2) - 80;
 
+    // Gold File Explorer taskbar icon (startX + 38 .. startX + 60)
+    if (y >= tbY && x >= startX + 34 && x <= startX + 64) {
+        g_startMenuOpen = false;
+        if (explorer_is_open()) {
+            explorer_close(g_fb);
+        } else {
+            explorer_open(g_fb);
+        }
+        mouse_redraw_cursor();
+        return;
+    }
+
+    // Start button on taskbar
     if (y >= tbY && x >= startX - 8 && x <= startX + 30) {
         g_startMenuOpen = !g_startMenuOpen;
         if (g_startMenuOpen) {
@@ -348,24 +396,33 @@ void desktop_handle_click(uint32_t x, uint32_t y) {
         uint32_t menuX = (g_fb.width - menuW) / 2;
         uint32_t menuY = tbY - menuH - 10;
 
-        bool runHello   = (x >= menuX + 20  && x <= menuX + 170 && y >= menuY + 54 && y <= menuY + 102);
-        bool runPs      = (x >= menuX + 188 && x <= menuX + 338 && y >= menuY + 54 && y <= menuY + 102);
-        bool runMemInfo = (x >= menuX + 20  && x <= menuX + 170 && y >= menuY + 114 && y <= menuY + 162);
-        bool runReboot  = (x >= menuX + 188 && x <= menuX + 338 && y >= menuY + 114 && y <= menuY + 162);
+        bool runHello    = (x >= menuX + 20  && x <= menuX + 170 && y >= menuY + 54 && y <= menuY + 102);
+        bool runRing3    = (x >= menuX + 188 && x <= menuX + 338 && y >= menuY + 54 && y <= menuY + 102);
+        bool openExp     = (x >= menuX + 20  && x <= menuX + 170 && y >= menuY + 114 && y <= menuY + 162);
+        bool runReboot   = (x >= menuX + 188 && x <= menuX + 338 && y >= menuY + 114 && y <= menuY + 162);
 
         g_startMenuOpen = false;
+        if (openExp) {
+            explorer_open(g_fb);
+            mouse_redraw_cursor();
+            return;
+        }
+
         fb_draw_desktop_scene(g_fb);
         console_clear();
         if (runReboot) {
             run_command_str("reboot");
         } else if (runHello) {
             run_command_str("run hello.exe");
-        } else if (runPs) {
-            run_command_str("ps");
-        } else if (runMemInfo) {
-            run_command_str("meminfo");
+        } else if (runRing3) {
+            run_command_str("ring3test");
         }
         print_prompt();
+        mouse_redraw_cursor();
+        return;
+    }
+
+    if (explorer_handle_click(g_fb, x, y)) {
         mouse_redraw_cursor();
     }
 }
@@ -378,9 +435,9 @@ void keyboard_init(const FramebufferInfo& fb) {
     console_clear();
     console_print("BriansSoftwareWindows11 Pro [Kernel v0.1.0 - x86_64 Long Mode]\n");
     console_print("(c) 2026 Brian Croner / Brians Software. Licensed under GNU AGPL-3.0-or-later.\n\n");
-    console_print("[OK] RAMFS mounted at C:\\ (README.txt, hello.exe preloaded)\n");
-    console_print("[OK] PE32+ Loader & Round-Robin Task Scheduler Active\n");
-    console_print("[OK] Type 'dir', 'run hello.exe', 'ps', or click Start.\n\n");
+    console_print("[OK] Ring-3 User Mode (SYSCALL/SYSRET) & TSS Active\n");
+    console_print("[OK] ATA PIO Primary Master Disk & RAMFS Mounted at C:\\\n");
+    console_print("[OK] Type 'ring3test', 'disksave README.txt', 'explorer', or click gold icon.\n\n");
     print_prompt();
 }
 
@@ -396,6 +453,8 @@ void keyboard_handle_irq() {
         return;
     }
     if (scancode & 0x80) return;
+
+    if (explorer_is_open()) return;
 
     if (scancode < 128) {
         char ch = g_shiftDown ? SCANCODE_SHIFT_MAP[scancode] : SCANCODE_MAP[scancode];

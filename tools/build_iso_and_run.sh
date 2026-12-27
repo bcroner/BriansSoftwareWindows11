@@ -8,13 +8,24 @@ BUILD_DIR="build/kernel"
 ISO_ROOT="${BUILD_DIR}/isodir"
 KERNEL_ELF="${BUILD_DIR}/brians_kernel.elf"
 ISO_FILE="build/BriansSoftwareWindows11.iso"
+DISK_IMG="build/disk.img"
 
 mkdir -p "${ISO_ROOT}/boot/grub"
 
-echo "[1/3] Compiling bare-metal x86_64 kernel + RAMFS + PE32+ Loader + Scheduler..."
+# Create a 16 MiB persistent raw ATA disk image if it does not exist yet
+if [[ ! -f "${DISK_IMG}" ]]; then
+    dd if=/dev/zero of="${DISK_IMG}" bs=1M count=16 status=none
+fi
+
+echo "[1/3] Compiling bare-metal x86_64 kernel + Ring-3 + ATA + File Explorer..."
 CXXFLAGS="-std=c++20 -ffreestanding -O2 -Wall -Wextra -fno-exceptions -fno-rtti -mno-red-zone -Ikernel/include"
 
-ASM_SRCS=(kernel/src/boot.S kernel/src/interrupts.S kernel/src/context_switch.S)
+ASM_SRCS=(
+    kernel/src/boot.S
+    kernel/src/interrupts.S
+    kernel/src/context_switch.S
+    kernel/src/usermode.S
+)
 CPP_SRCS=(
     kernel/src/kernel.cpp
     kernel/src/idt.cpp
@@ -24,6 +35,9 @@ CPP_SRCS=(
     kernel/src/ramfs.cpp
     kernel/src/pe_exec.cpp
     kernel/src/scheduler.cpp
+    kernel/src/usermode.cpp
+    kernel/src/ata.cpp
+    kernel/src/explorer.cpp
     kernel/src/framebuffer.cpp
     kernel/src/font8x16.cpp
 )
@@ -85,9 +99,10 @@ if [[ "${1:-}" == "--no-run" ]]; then
     exit 0
 fi
 
-echo "[3/3] Booting ${ISO_FILE} in QEMU..."
+echo "[3/3] Booting ${ISO_FILE} + ${DISK_IMG} in QEMU..."
 qemu-system-x86_64 \
     -cdrom "${ISO_FILE}" \
+    -drive file="${DISK_IMG}",format=raw,index=0,media=disk \
     -m 512M \
     -serial stdio \
     -no-reboot
