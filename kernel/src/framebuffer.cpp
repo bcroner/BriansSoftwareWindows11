@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Brian Croner / Brians Software
 
 #include "framebuffer.hpp"
+#include "font8x16.hpp"
 
 namespace {
 
@@ -28,7 +29,11 @@ inline void put_pixel(const BriansKernel::FramebufferInfo& fb, uint32_t x, uint3
     row[x] = argb;
 }
 
-void fill_rect(const BriansKernel::FramebufferInfo& fb, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t argb) {
+} // namespace
+
+namespace BriansKernel {
+
+void fb_fill_rect(const FramebufferInfo& fb, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t argb) {
     for (uint32_t dy = 0; dy < h; ++dy) {
         for (uint32_t dx = 0; dx < w; ++dx) {
             put_pixel(fb, x + dx, y + dy, argb);
@@ -36,9 +41,26 @@ void fill_rect(const BriansKernel::FramebufferInfo& fb, uint32_t x, uint32_t y, 
     }
 }
 
-} // namespace
+void fb_draw_char(const FramebufferInfo& fb, uint32_t x, uint32_t y, char c, uint32_t fg, uint32_t bg) {
+    if (!fb.available) return;
+    const uint8_t* glyph = get_glyph_8x16(c);
+    for (uint32_t row = 0; row < 16; ++row) {
+        uint8_t bits = glyph[row];
+        for (uint32_t col = 0; col < 8; ++col) {
+            uint32_t color = (bits & (0x80 >> col)) ? fg : bg;
+            put_pixel(fb, x + col, y + row, color);
+        }
+    }
+}
 
-namespace BriansKernel {
+void fb_draw_string(const FramebufferInfo& fb, uint32_t x, uint32_t y, const char* str, uint32_t fg, uint32_t bg) {
+    if (!fb.available || !str) return;
+    uint32_t cx = x;
+    for (uint32_t i = 0; str[i] != '\0'; ++i) {
+        fb_draw_char(fb, cx, y, str[i], fg, bg);
+        cx += 8;
+    }
+}
 
 FramebufferInfo fb_init_from_multiboot2(uint64_t mb2_addr) {
     FramebufferInfo info{};
@@ -50,11 +72,11 @@ FramebufferInfo fb_init_from_multiboot2(uint64_t mb2_addr) {
 
     while (ptr < end) {
         const auto* tag = reinterpret_cast<const MB2TagHeader*>(ptr);
-        if (tag->type == 0) break; // End tag
+        if (tag->type == 0) break;
 
         if (tag->type == 8 && tag->size >= sizeof(MB2TagFramebuffer)) {
             const auto* fbTag = reinterpret_cast<const MB2TagFramebuffer*>(ptr);
-            if (fbTag->fb_type == 1 && fbTag->bpp == 32) { // RGB direct color
+            if (fbTag->fb_type == 1 && fbTag->bpp == 32) {
                 info.addr = fbTag->addr;
                 info.pitch = fbTag->pitch;
                 info.width = fbTag->width;
@@ -86,33 +108,37 @@ void fb_draw_desktop_scene(const FramebufferInfo& fb) {
         }
     }
 
-    // 2. Centered Fluent-style window frame with title bar
-    uint32_t winW = 680;
-    uint32_t winH = 420;
+    // 2. Centered Terminal Window (760x460)
+    uint32_t winW = 760;
+    uint32_t winH = 460;
     uint32_t winX = (fb.width - winW) / 2;
     uint32_t winY = (fb.height - winH) / 2 - 20;
 
-    fill_rect(fb, winX - 2, winY - 2, winW + 4, winH + 4, 0xFF3A7BD5); // Window border
-    fill_rect(fb, winX, winY, winW, 36, 0xFF141E30);                     // Title bar
-    fill_rect(fb, winX, winY + 36, winW, winH - 36, 0xFF1B263B);         // Client area
-    fill_rect(fb, winX + winW - 32, winY + 8, 20, 20, 0xFFE63946);       // Close button
+    fb_fill_rect(fb, winX - 2, winY - 2, winW + 4, winH + 4, 0xFF3A7BD5);
+    fb_fill_rect(fb, winX, winY, winW, 36, 0xFF141E30);
+    fb_fill_rect(fb, winX, winY + 36, winW, winH - 36, 0xFF0F172A);
+    fb_fill_rect(fb, winX + winW - 32, winY + 8, 20, 20, 0xFFE63946);
 
-    // 3. Bottom Centered Taskbar & Start Button (4-pane logo)
+    fb_draw_string(fb, winX + 14, winY + 10, "BriansSoftwareWindows11 Pro - Kernel Terminal (AGPLv3)", 0xFFF8FAFC, 0xFF141E30);
+    fb_draw_char(fb, winX + winW - 26, winY + 10, 'X', 0xFFFFFFFF, 0xFFE63946);
+
+    // 3. Bottom Centered Taskbar
     uint32_t tbH = 48;
     uint32_t tbY = fb.height - tbH;
-    fill_rect(fb, 0, tbY, fb.width, tbH, 0xFF0D1321);
+    fb_fill_rect(fb, 0, tbY, fb.width, tbH, 0xFF0D1321);
 
     uint32_t startX = (fb.width / 2) - 80;
     uint32_t startY = tbY + 12;
-    fill_rect(fb, startX,      startY,      10, 10, 0xFF38B6FF);
-    fill_rect(fb, startX + 12, startY,      10, 10, 0xFF38B6FF);
-    fill_rect(fb, startX,      startY + 12, 10, 10, 0xFF38B6FF);
-    fill_rect(fb, startX + 12, startY + 12, 10, 10, 0xFF38B6FF);
+    fb_fill_rect(fb, startX,      startY,      10, 10, 0xFF38B6FF);
+    fb_fill_rect(fb, startX + 12, startY,      10, 10, 0xFF38B6FF);
+    fb_fill_rect(fb, startX,      startY + 12, 10, 10, 0xFF38B6FF);
+    fb_fill_rect(fb, startX + 12, startY + 12, 10, 10, 0xFF38B6FF);
 
-    // Pinned app icons on taskbar
-    fill_rect(fb, startX + 38, startY, 22, 22, 0xFFFFB703); // Explorer icon
-    fill_rect(fb, startX + 72, startY, 22, 22, 0xFF2EC4B6); // Terminal icon
-    fill_rect(fb, startX + 106, startY, 22, 22, 0xFF8338EC); // Settings icon
+    fb_fill_rect(fb, startX + 38, startY, 22, 22, 0xFFFFB703);
+    fb_fill_rect(fb, startX + 72, startY, 22, 22, 0xFF2EC4B6);
+    fb_fill_rect(fb, startX + 106, startY, 22, 22, 0xFF8338EC);
+
+    fb_draw_string(fb, fb.width - 140, tbY + 16, "AGPLv3 | x86_64", 0xFF94A3B8, 0xFF0D1321);
 }
 
 } // namespace BriansKernel

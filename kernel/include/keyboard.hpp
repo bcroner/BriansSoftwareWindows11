@@ -2,11 +2,12 @@
 // Copyright (C) 2026 Brian Croner / Brians Software
 
 #pragma once
+#include "framebuffer.hpp"
 #include <stdint.h>
 
 namespace BriansKernel {
 
-void keyboard_init();
+void keyboard_init(const FramebufferInfo& fb);
 void keyboard_handle_irq();
 void console_putchar(char c);
 void console_print(const char* str);

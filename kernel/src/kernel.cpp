@@ -57,15 +57,12 @@ extern "C" void kmain(uint32_t multiboot_magic, uint64_t multiboot_info_addr) {
     if (fb.available) {
         serial_print("[GFX]  Linear Framebuffer 1280x720x32bpp active!\n");
         BriansKernel::fb_draw_desktop_scene(fb);
-    } else {
-        serial_print("[GFX]  Fallback VGA text mode active.\n");
-        BriansKernel::console_clear();
     }
 
     BriansKernel::idt_init();
-    BriansKernel::keyboard_init();
+    BriansKernel::keyboard_init(fb);
 
-    serial_print("[INIT] IDT & PS/2 Keyboard IRQ1 enabled.\n");
+    serial_print("[INIT] Bitmap Font Console & PS/2 Keyboard IRQ1 enabled.\n");
 
     while (true) {
         asm volatile("hlt");
