@@ -86,8 +86,7 @@ uint64_t syscall_dispatch_c(uint64_t syscallNum, uint64_t arg1) {
         }
         return 1;
     }
-    // syscallNum == 0 -> SYS_EXIT
-    return 0;
+    return 0; // SYS_EXIT
 }
 }
 
@@ -100,16 +99,11 @@ void usermode_init() {
     g_tss.rsp0 = g_kernel_syscall_rsp;
     g_tss.iomapBase = sizeof(TSS64);
 
-    // 0x08: Kernel Code (64-bit, DPL=0)
     g_gdt.kernelCode = {0, 0, 0, 0x9A, 0x20, 0};
-    // 0x10: Kernel Data (DPL=0)
     g_gdt.kernelData = {0, 0, 0, 0x92, 0x00, 0};
-    // 0x18: User Data (DPL=3 -> selector 0x1B)
     g_gdt.userData   = {0, 0, 0, 0xF2, 0x00, 0};
-    // 0x20: User Code (64-bit, DPL=3 -> selector 0x23)
     g_gdt.userCode   = {0, 0, 0, 0xFA, 0x20, 0};
 
-    // 0x28: 64-bit TSS Descriptor
     uint64_t tssAddr = reinterpret_cast<uint64_t>(&g_tss);
     uint32_t tssLimit = sizeof(TSS64) - 1;
     g_gdt.tssDesc.limitLow    = tssLimit & 0xFFFF;
@@ -127,32 +121,26 @@ void usermode_init() {
     asm volatile("lgdt %0" : : "m"(g_gdtr));
     asm volatile("ltr %%ax" : : "a"(static_cast<uint16_t>(0x28)));
 
-    // Enable SYSCALL/SYSRET in IA32_EFER (bit 0 = SCE)
     constexpr uint32_t MSR_EFER  = 0xC0000080;
     constexpr uint32_t MSR_STAR  = 0xC0000081;
     constexpr uint32_t MSR_LSTAR = 0xC0000082;
     constexpr uint32_t MSR_FMASK = 0xC0000084;
 
     wrmsr(MSR_EFER, rdmsr(MSR_EFER) | 1ULL);
-    // STAR[47:32] = 0x08 (Kernel CS), STAR[63:48] = 0x10 (SYSRET loads CS=0x10+16=0x20|3, SS=0x10+8=0x18|3)
     uint64_t star = (0x0010ULL << 48) | (0x0008ULL << 32);
     wrmsr(MSR_STAR, star);
     wrmsr(MSR_LSTAR, reinterpret_cast<uint64_t>(&syscall_entry_stub));
-    wrmsr(MSR_FMASK, 0x200); // Mask IF during syscall entry
+    wrmsr(MSR_FMASK, 0x200);
+}
+
+void usermode_exec_entry(uint64_t userRip, uint64_t userRsp) {
+    enter_ring3_trampoline(userRip, userRsp);
 }
 
 void usermode_run_ring3_demo() {
-    // Allocate a user-accessible page (below 16 MiB identity map where U/S=1)
     auto* userPage = static_cast<uint8_t*>(kmalloc(8192));
     if (!userPage) return;
 
-    // Copy Ring-3 machine code + message into userPage
-    // Machine code:
-    //   mov eax, 1               (B8 01 00 00 00) -> SYS_WRITE_CONSOLE
-    //   lea rdi, [rip + 0x12]    (48 8D 3D 12 00 00 00)
-    //   syscall                  (0F 05)
-    //   xor eax, eax             (31 C0) -> SYS_EXIT (0)
-    //   syscall                  (0F 05)
     const char* msg = "[Ring-3 CPL=3] Hello from User Space via SYSCALL ABI!\n";
     size_t msgLen = 0;
     while (msg[msgLen] != '\0') ++msgLen;
@@ -175,18 +163,4 @@ void usermode_run_ring3_demo() {
     kfree(userPage);
 }
 
-} // namespace BriansKernel
-
-namespace BriansKernel {
-
-void usermode_enter_entry(uint64_t userRip, uint64_t userRsp) {
-    enter_ring3_trampoline(userRip, userRsp);
-}
-
-} // namespace BriansKernel
-
-namespace BriansKernel {
-void usermode_exec_entry(uint64_t userRip, uint64_t userRsp) {
-    enter_ring3_trampoline(userRip, userRsp);
-}
 } // namespace BriansKernel
