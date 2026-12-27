@@ -3,6 +3,8 @@
 
 #include "idt.hpp"
 #include "keyboard.hpp"
+#include "mouse.hpp"
+#include "pmm.hpp"
 #include "framebuffer.hpp"
 #include <stdint.h>
 #include <stddef.h>
@@ -53,6 +55,13 @@ extern "C" void kmain(uint32_t multiboot_magic, uint64_t multiboot_info_addr) {
         serial_print("[BOOT] Multiboot2 handshake verified (0x36D76289).\n");
     }
 
+    BriansKernel::pmm_init(multiboot_info_addr);
+    void* testHeap = BriansKernel::kmalloc(256);
+    if (testHeap) {
+        BriansKernel::kfree(testHeap);
+        serial_print("[MEM]  PMM & kmalloc heap verified.\n");
+    }
+
     BriansKernel::FramebufferInfo fb = BriansKernel::fb_init_from_multiboot2(multiboot_info_addr);
     if (fb.available) {
         serial_print("[GFX]  Linear Framebuffer 1280x720x32bpp active!\n");
@@ -61,8 +70,9 @@ extern "C" void kmain(uint32_t multiboot_magic, uint64_t multiboot_info_addr) {
 
     BriansKernel::idt_init();
     BriansKernel::keyboard_init(fb);
+    BriansKernel::mouse_init(fb);
 
-    serial_print("[INIT] Bitmap Font Console & PS/2 Keyboard IRQ1 enabled.\n");
+    serial_print("[INIT] Desktop Shell, Start Menu, Timer & PS/2 Mouse active.\n");
 
     while (true) {
         asm volatile("hlt");

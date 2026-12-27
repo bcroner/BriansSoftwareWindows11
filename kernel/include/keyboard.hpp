@@ -9,6 +9,9 @@ namespace BriansKernel {
 
 void keyboard_init(const FramebufferInfo& fb);
 void keyboard_handle_irq();
+void desktop_handle_click(uint32_t x, uint32_t y);
+void desktop_tick_timer();
+
 void console_putchar(char c);
 void console_print(const char* str);
 void console_clear();

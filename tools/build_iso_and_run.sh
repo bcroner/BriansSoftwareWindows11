@@ -11,7 +11,7 @@ ISO_FILE="build/BriansSoftwareWindows11.iso"
 
 mkdir -p "${ISO_ROOT}/boot/grub"
 
-echo "[1/3] Compiling bare-metal x86_64 kernel + Framebuffer + 8x16 Font + IDT..."
+echo "[1/3] Compiling bare-metal x86_64 kernel + PMM + Mouse + Framebuffer..."
 CXXFLAGS="-std=c++20 -ffreestanding -O2 -Wall -Wextra -fno-exceptions -fno-rtti -mno-red-zone -Ikernel/include"
 
 if command -v x86_64-elf-g++ >/dev/null 2>&1; then
@@ -20,24 +20,30 @@ if command -v x86_64-elf-g++ >/dev/null 2>&1; then
     x86_64-elf-g++ -c kernel/src/kernel.cpp -o "${BUILD_DIR}/kernel.o" ${CXXFLAGS}
     x86_64-elf-g++ -c kernel/src/idt.cpp -o "${BUILD_DIR}/idt.o" ${CXXFLAGS}
     x86_64-elf-g++ -c kernel/src/keyboard.cpp -o "${BUILD_DIR}/keyboard.o" ${CXXFLAGS}
+    x86_64-elf-g++ -c kernel/src/mouse.cpp -o "${BUILD_DIR}/mouse.o" ${CXXFLAGS}
+    x86_64-elf-g++ -c kernel/src/pmm.cpp -o "${BUILD_DIR}/pmm.o" ${CXXFLAGS}
     x86_64-elf-g++ -c kernel/src/framebuffer.cpp -o "${BUILD_DIR}/framebuffer.o" ${CXXFLAGS}
     x86_64-elf-g++ -c kernel/src/font8x16.cpp -o "${BUILD_DIR}/font8x16.o" ${CXXFLAGS}
     x86_64-elf-ld -n -T kernel/linker.ld -o "${KERNEL_ELF}" \
         "${BUILD_DIR}/boot.o" "${BUILD_DIR}/interrupts.o" \
         "${BUILD_DIR}/kernel.o" "${BUILD_DIR}/idt.o" \
-        "${BUILD_DIR}/keyboard.o" "${BUILD_DIR}/framebuffer.o" "${BUILD_DIR}/font8x16.o"
+        "${BUILD_DIR}/keyboard.o" "${BUILD_DIR}/mouse.o" "${BUILD_DIR}/pmm.o" \
+        "${BUILD_DIR}/framebuffer.o" "${BUILD_DIR}/font8x16.o"
 else
     clang --target=x86_64-none-elf -c kernel/src/boot.S -o "${BUILD_DIR}/boot.o"
     clang --target=x86_64-none-elf -c kernel/src/interrupts.S -o "${BUILD_DIR}/interrupts.o"
     clang++ --target=x86_64-none-elf -c kernel/src/kernel.cpp -o "${BUILD_DIR}/kernel.o" ${CXXFLAGS}
     clang++ --target=x86_64-none-elf -c kernel/src/idt.cpp -o "${BUILD_DIR}/idt.o" ${CXXFLAGS}
     clang++ --target=x86_64-none-elf -c kernel/src/keyboard.cpp -o "${BUILD_DIR}/keyboard.o" ${CXXFLAGS}
+    clang++ --target=x86_64-none-elf -c kernel/src/mouse.cpp -o "${BUILD_DIR}/mouse.o" ${CXXFLAGS}
+    clang++ --target=x86_64-none-elf -c kernel/src/pmm.cpp -o "${BUILD_DIR}/pmm.o" ${CXXFLAGS}
     clang++ --target=x86_64-none-elf -c kernel/src/framebuffer.cpp -o "${BUILD_DIR}/framebuffer.o" ${CXXFLAGS}
     clang++ --target=x86_64-none-elf -c kernel/src/font8x16.cpp -o "${BUILD_DIR}/font8x16.o" ${CXXFLAGS}
     ld.lld -n -T kernel/linker.ld -o "${KERNEL_ELF}" \
         "${BUILD_DIR}/boot.o" "${BUILD_DIR}/interrupts.o" \
         "${BUILD_DIR}/kernel.o" "${BUILD_DIR}/idt.o" \
-        "${BUILD_DIR}/keyboard.o" "${BUILD_DIR}/framebuffer.o" "${BUILD_DIR}/font8x16.o"
+        "${BUILD_DIR}/keyboard.o" "${BUILD_DIR}/mouse.o" "${BUILD_DIR}/pmm.o" \
+        "${BUILD_DIR}/framebuffer.o" "${BUILD_DIR}/font8x16.o"
 fi
 
 cp "${KERNEL_ELF}" "${ISO_ROOT}/boot/brians_kernel.elf"

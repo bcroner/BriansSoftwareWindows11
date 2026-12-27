@@ -2,6 +2,8 @@
 // Copyright (C) 2026 Brian Croner / Brians Software
 
 #include "keyboard.hpp"
+#include "mouse.hpp"
+#include "pmm.hpp"
 #include <stddef.h>
 
 namespace {
@@ -18,6 +20,8 @@ constexpr uint32_t BG_COLOR = 0xFF0F172A;
 size_t g_cursorRow = 0;
 size_t g_cursorCol = 0;
 bool   g_shiftDown = false;
+bool   g_startMenuOpen = false;
+uint64_t g_ticks = 0;
 
 constexpr size_t CMD_BUF_SIZE = 128;
 char   g_cmdBuf[CMD_BUF_SIZE];
@@ -42,51 +46,105 @@ bool str_eq(const char* a, const char* b) {
     return a[i] == b[i];
 }
 
+void print_u64(uint64_t val) {
+    char buf[24];
+    int idx = 0;
+    if (val == 0) {
+        BriansKernel::console_putchar('0');
+        return;
+    }
+    while (val > 0 && idx < 23) {
+        buf[idx++] = static_cast<char>('0' + (val % 10));
+        val /= 10;
+    }
+    while (idx > 0) {
+        BriansKernel::console_putchar(buf[--idx]);
+    }
+}
+
 void draw_cursor(bool visible) {
-    if (!g_fb.available) return;
+    if (!g_fb.available || g_startMenuOpen) return;
     uint32_t px = TERM_X + static_cast<uint32_t>(g_cursorCol) * 8;
     uint32_t py = TERM_Y + static_cast<uint32_t>(g_cursorRow) * 16 + 13;
     BriansKernel::fb_fill_rect(g_fb, px, py, 8, 2, visible ? 0xFF38B6FF : BG_COLOR);
+}
+
+void render_start_menu_popup() {
+    if (!g_fb.available) return;
+    uint32_t menuW = 360;
+    uint32_t menuH = 300;
+    uint32_t menuX = (g_fb.width - menuW) / 2;
+    uint32_t menuY = g_fb.height - 48 - menuH - 10;
+
+    BriansKernel::fb_fill_rect(g_fb, menuX - 2, menuY - 2, menuW + 4, menuH + 4, 0xFF38B6FF);
+    BriansKernel::fb_fill_rect(g_fb, menuX, menuY, menuW, menuH, 0xFF141E30);
+
+    BriansKernel::fb_draw_string(g_fb, menuX + 18, menuY + 16, "BriansSoftwareWindows11 Start", 0xFFF8FAFC, 0xFF141E30);
+    BriansKernel::fb_fill_rect(g_fb, menuX + 16, menuY + 38, menuW - 32, 2, 0xFF334155);
+
+    BriansKernel::fb_fill_rect(g_fb, menuX + 20, menuY + 54, 150, 48, 0xFF1E293B);
+    BriansKernel::fb_draw_string(g_fb, menuX + 32, menuY + 70, "[1] Terminal", 0xFF38B6FF, 0xFF1E293B);
+
+    BriansKernel::fb_fill_rect(g_fb, menuX + 188, menuY + 54, 150, 48, 0xFF1E293B);
+    BriansKernel::fb_draw_string(g_fb, menuX + 200, menuY + 70, "[2] SysInfo", 0xFF2EC4B6, 0xFF1E293B);
+
+    BriansKernel::fb_fill_rect(g_fb, menuX + 20, menuY + 114, 150, 48, 0xFF1E293B);
+    BriansKernel::fb_draw_string(g_fb, menuX + 32, menuY + 130, "[3] MemInfo", 0xFFFFB703, 0xFF1E293B);
+
+    BriansKernel::fb_fill_rect(g_fb, menuX + 188, menuY + 114, 150, 48, 0xFF3F1D2E);
+    BriansKernel::fb_draw_string(g_fb, menuX + 200, menuY + 130, "[4] Reboot", 0xFFFCA5A5, 0xFF3F1D2E);
+
+    BriansKernel::fb_fill_rect(g_fb, menuX + 16, menuY + menuH - 44, menuW - 32, 1, 0xFF334155);
+    BriansKernel::fb_draw_string(g_fb, menuX + 18, menuY + menuH - 30, "Admin | GNU AGPL-3.0-or-later", 0xFF94A3B8, 0xFF141E30);
 }
 
 void print_prompt() {
     BriansKernel::console_print("C:\\> ");
 }
 
-void execute_command() {
-    g_cmdBuf[g_cmdLen] = '\0';
-    BriansKernel::console_putchar('\n');
-
-    if (g_cmdLen == 0) {
-        print_prompt();
-        return;
-    }
-
-    if (str_eq(g_cmdBuf, "help")) {
+void run_command_str(const char* cmd) {
+    if (str_eq(cmd, "help")) {
         BriansKernel::console_print("Available Commands:\n");
         BriansKernel::console_print("  help     - Show this command reference\n");
         BriansKernel::console_print("  ver      - Display BriansSoftwareWindows11 OS version\n");
         BriansKernel::console_print("  sysinfo  - Show CPU, IDT & Framebuffer specs\n");
+        BriansKernel::console_print("  meminfo  - Show PMM physical RAM & kmalloc heap stats\n");
         BriansKernel::console_print("  cls      - Clear terminal screen\n");
         BriansKernel::console_print("  reboot   - Trigger system reset via 8042 controller\n");
-    } else if (str_eq(g_cmdBuf, "ver")) {
+    } else if (str_eq(cmd, "ver")) {
         BriansKernel::console_print("BriansSoftwareWindows11 Pro [Version 0.1.0-AGPLv3]\n");
-    } else if (str_eq(g_cmdBuf, "sysinfo")) {
+    } else if (str_eq(cmd, "sysinfo")) {
         BriansKernel::console_print("Architecture : x86_64 Long Mode (4GiB Identity Paging)\n");
         BriansKernel::console_print("Display      : 1280x720x32bpp Linear Framebuffer + 8x16 Bitmap Font\n");
-        BriansKernel::console_print("Interrupts   : 64-bit IDT + 8259 PIC Active\n");
+        BriansKernel::console_print("Input        : 64-bit IDT + PS/2 Keyboard (IRQ1) + PS/2 Mouse (IRQ12)\n");
         BriansKernel::console_print("License      : GNU AGPL-3.0-or-later\n");
-    } else if (str_eq(g_cmdBuf, "cls")) {
+    } else if (str_eq(cmd, "meminfo")) {
+        BriansKernel::MemoryStats st = BriansKernel::pmm_get_stats();
+        BriansKernel::console_print("Total Physical RAM : ");
+        print_u64(st.totalBytes / (1024 * 1024));
+        BriansKernel::console_print(" MiB\nFree Physical RAM  : ");
+        print_u64(st.freeBytes / (1024 * 1024));
+        BriansKernel::console_print(" MiB\nKernel Heap Used   : ");
+        print_u64(st.heapAllocatedBytes);
+        BriansKernel::console_print(" Bytes\n");
+    } else if (str_eq(cmd, "cls")) {
         BriansKernel::console_clear();
-    } else if (str_eq(g_cmdBuf, "reboot")) {
+    } else if (str_eq(cmd, "reboot")) {
         BriansKernel::console_print("Rebooting system...\n");
         outb(0x64, 0xFE);
     } else {
         BriansKernel::console_print("'");
-        BriansKernel::console_print(g_cmdBuf);
+        BriansKernel::console_print(cmd);
         BriansKernel::console_print("' is not recognized. Type 'help'.\n");
     }
+}
 
+void execute_command() {
+    g_cmdBuf[g_cmdLen] = '\0';
+    BriansKernel::console_putchar('\n');
+    if (g_cmdLen > 0) {
+        run_command_str(g_cmdBuf);
+    }
     g_cmdLen = 0;
     print_prompt();
 }
@@ -157,6 +215,68 @@ void console_print(const char* str) {
     }
 }
 
+void desktop_tick_timer() {
+    ++g_ticks;
+    if (!g_fb.available || (g_ticks % 100) != 0) return;
+
+    uint64_t totalSec = g_ticks / 100;
+    uint64_t mins = (totalSec / 60) % 60;
+    uint64_t secs = totalSec % 60;
+
+    char clockStr[16] = "Up 00:00";
+    clockStr[3] = static_cast<char>('0' + (mins / 10));
+    clockStr[4] = static_cast<char>('0' + (mins % 10));
+    clockStr[6] = static_cast<char>('0' + (secs / 10));
+    clockStr[7] = static_cast<char>('0' + (secs % 10));
+
+    uint32_t tbY = g_fb.height - 48;
+    fb_draw_string(g_fb, g_fb.width - 230, tbY + 16, clockStr, 0xFF38B6FF, 0xFF0D1321);
+}
+
+void desktop_handle_click(uint32_t x, uint32_t y) {
+    if (!g_fb.available) return;
+
+    uint32_t tbY = g_fb.height - 48;
+    uint32_t startX = (g_fb.width / 2) - 80;
+
+    if (y >= tbY && x >= startX - 8 && x <= startX + 30) {
+        g_startMenuOpen = !g_startMenuOpen;
+        if (g_startMenuOpen) {
+            render_start_menu_popup();
+        } else {
+            fb_draw_desktop_scene(g_fb);
+            console_clear();
+            print_prompt();
+        }
+        mouse_redraw_cursor();
+        return;
+    }
+
+    if (g_startMenuOpen) {
+        uint32_t menuW = 360;
+        uint32_t menuH = 300;
+        uint32_t menuX = (g_fb.width - menuW) / 2;
+        uint32_t menuY = tbY - menuH - 10;
+
+        bool runSysInfo = (x >= menuX + 188 && x <= menuX + 338 && y >= menuY + 54 && y <= menuY + 102);
+        bool runMemInfo = (x >= menuX + 20  && x <= menuX + 170 && y >= menuY + 114 && y <= menuY + 162);
+        bool runReboot  = (x >= menuX + 188 && x <= menuX + 338 && y >= menuY + 114 && y <= menuY + 162);
+
+        g_startMenuOpen = false;
+        fb_draw_desktop_scene(g_fb);
+        console_clear();
+        if (runReboot) {
+            run_command_str("reboot");
+        } else if (runSysInfo) {
+            run_command_str("sysinfo");
+        } else if (runMemInfo) {
+            run_command_str("meminfo");
+        }
+        print_prompt();
+        mouse_redraw_cursor();
+    }
+}
+
 void keyboard_init(const FramebufferInfo& fb) {
     g_fb = fb;
     while (inb(0x64) & 0x01) {
@@ -165,8 +285,9 @@ void keyboard_init(const FramebufferInfo& fb) {
     console_clear();
     console_print("BriansSoftwareWindows11 Pro [Kernel v0.1.0 - x86_64 Long Mode]\n");
     console_print("(c) 2026 Brian Croner / Brians Software. Licensed under GNU AGPL-3.0-or-later.\n\n");
-    console_print("[OK] 1280x720x32bpp Linear Framebuffer & 8x16 Bitmap Font Active\n");
-    console_print("[OK] 64-bit IDT & PS/2 Keyboard Driver Ready. Type 'help' below.\n\n");
+    console_print("[OK] 1280x720x32bpp Linear Framebuffer + 8x16 Bitmap Font Active\n");
+    console_print("[OK] PMM Page Allocator & kmalloc Heap Initialized\n");
+    console_print("[OK] PS/2 Keyboard (IRQ1) & Mouse (IRQ12) Ready. Click Start or type 'help'.\n\n");
     print_prompt();
 }
 

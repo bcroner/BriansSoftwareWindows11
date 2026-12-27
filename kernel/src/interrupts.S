@@ -102,3 +102,5 @@ isr_common_stub:
 
     add $16, %rsp
     iretq
+
+IRQ_STUB 12, 44

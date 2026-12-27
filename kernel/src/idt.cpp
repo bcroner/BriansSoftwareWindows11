@@ -3,6 +3,7 @@
 
 #include "idt.hpp"
 #include "keyboard.hpp"
+#include "mouse.hpp"
 
 extern "C" {
 void isr_0();  void isr_1();  void isr_2();  void isr_3();
@@ -13,7 +14,7 @@ void isr_16(); void isr_17(); void isr_18(); void isr_19();
 void isr_20(); void isr_21(); void isr_22(); void isr_23();
 void isr_24(); void isr_25(); void isr_26(); void isr_27();
 void isr_28(); void isr_29(); void isr_30(); void isr_31();
-void irq_0();  void irq_1();
+void irq_0();  void irq_1();  void irq_12();
 }
 
 namespace {
@@ -29,32 +30,37 @@ inline void io_wait() {
     outb(0x80, 0);
 }
 
+void pit_init_100hz() {
+    // 1193182 Hz / 100 Hz = 11931 (0x2E9B)
+    uint16_t divisor = 11931;
+    outb(0x43, 0x36);
+    outb(0x40, static_cast<uint8_t>(divisor & 0xFF));
+    outb(0x40, static_cast<uint8_t>((divisor >> 8) & 0xFF));
+}
+
 void pic_remap() {
-    // ICW1: start initialization
     outb(0x20, 0x11); io_wait();
     outb(0xA0, 0x11); io_wait();
 
-    // ICW2: remap Master PIC to 0x20 (32), Slave PIC to 0x28 (40)
     outb(0x21, 0x20); io_wait();
     outb(0xA1, 0x28); io_wait();
 
-    // ICW3: tell Master/Slave wiring
     outb(0x21, 0x04); io_wait();
     outb(0xA1, 0x02); io_wait();
 
-    // ICW4: 8086 mode
     outb(0x21, 0x01); io_wait();
     outb(0xA1, 0x01); io_wait();
 
-    // Unmask IRQ1 (Keyboard) on Master PIC; mask others for now
-    outb(0x21, 0xFD);
-    outb(0xA1, 0xFF);
+    // Unmask IRQ0 (Timer), IRQ1 (Keyboard), and IRQ2 (Cascade to Slave PIC) -> 0xF8
+    outb(0x21, 0xF8);
+    // Unmask IRQ12 (PS/2 Mouse = bit 4 on Slave PIC) -> 0xEF
+    outb(0xA1, 0xEF);
 }
 
 void idt_set_gate(uint8_t num, void (*handler)(), uint8_t flags) {
     uint64_t addr = reinterpret_cast<uint64_t>(handler);
     g_idt[num].offsetLow  = addr & 0xFFFF;
-    g_idt[num].selector   = 0x08; // 64-bit Kernel Code Segment
+    g_idt[num].selector   = 0x08;
     g_idt[num].ist        = 0;
     g_idt[num].typeAttr   = flags;
     g_idt[num].offsetMid  = (addr >> 16) & 0xFFFF;
@@ -84,8 +90,10 @@ void idt_init() {
 
     idt_set_gate(32, irq_0, 0x8E);
     idt_set_gate(33, irq_1, 0x8E);
+    idt_set_gate(44, irq_12, 0x8E);
 
     pic_remap();
+    pit_init_100hz();
 
     g_idtr.limit = sizeof(g_idt) - 1;
     g_idtr.base  = reinterpret_cast<uint64_t>(&g_idt[0]);
@@ -97,8 +105,12 @@ void idt_init() {
 } // namespace BriansKernel
 
 extern "C" void interrupt_dispatch(BriansKernel::InterruptFrame* frame) {
-    if (frame->intNo == 33) {
+    if (frame->intNo == 32) {
+        BriansKernel::desktop_tick_timer();
+    } else if (frame->intNo == 33) {
         BriansKernel::keyboard_handle_irq();
+    } else if (frame->intNo == 44) {
+        BriansKernel::mouse_handle_irq();
     } else if (frame->intNo < 32) {
         BriansKernel::console_print("\n[KERNEL PANIC] CPU Exception Triggered!\n");
         while (true) {
@@ -106,7 +118,6 @@ extern "C" void interrupt_dispatch(BriansKernel::InterruptFrame* frame) {
         }
     }
 
-    // Send End-of-Interrupt (EOI) to PIC
     if (frame->intNo >= 32 && frame->intNo < 48) {
         if (frame->intNo >= 40) {
             outb(0xA0, 0x20);
@@ -114,4 +125,3 @@ extern "C" void interrupt_dispatch(BriansKernel::InterruptFrame* frame) {
         outb(0x20, 0x20);
     }
 }
-
