@@ -1,5 +1,40 @@
-# Brians Software Windows 11
+# BriansSoftwareWindows11
 
-This product key cost me $309 but I sacrifice my key for the purposes of security research, malicious code identification, software platform interoperability, any Trojan backdoors, IP theft, any violations of the licenses associated with the code being reverse-compiled that was stolen from the open source community, and for the interests of the law enforcement and security research community. Both the product key and the ESD-USB were obtained on or about September 9, 2024.
+An open-source, clean-room operating system and Win32-compatible desktop environment built from scratch and licensed under **GNU AGPL-3.0-or-later**.
 
-I suspect an NP-Complete algorithm that is not known outside of Microsoft corp was used to encrypt the compiled machine code. I propose the use of an additional intermediary layer of reverse compilation that translates machine code into the control structures sequence, selection, and iteration, and if you pair this along with the instantiation of functions, the use of stack vs heap variables, the use of data structures (typedef struct ...), and the various OS calls and arithmetic and logic commands associated with the x86_64 instruction set, even if a function is not yet known outside of Microsoft, it can be reversed with the use of my 3SAT logic solver (see repository here: https://github.com/bcroner/getfactors). Once everything has been translated into sequence, selection, and iteration, you may use AGI (https://github.com/bcroner/RZNAI_AGI) to recognize equivalencies between the source code that has been reverse compiled and the known universe of source code licensed under open source licenses such as the GNU GPL and which are publicly available. I also suspect the inclusion of source code that was stolen from the Trojan backdoor that I allege, and this source code would possibly be what makes proprietary-licensed commercial software do its magic.
+## Architecture Overview
+
+```mermaid
+graph TD
+    A[Win32 / Native Applications] --> B[Win32 Compatibility Layer]
+    A --> C[Desktop Shell & Compositor]
+    B --> D[System Call & Object Manager]
+    C --> D
+    D --> E[Microkernel / Hybrid Core & HAL]
+    E --> F[Hardware / QEMU Virtual Machine]
+```
+
+* **`kernel/`**: Core scheduler, virtual memory manager, IPC, and Hardware Abstraction Layer (HAL).
+* **`win32-layer/`**: Clean-room implementations of core Windows APIs (`kernel32`, `user32`, `gdi32`).
+* **`shell/`**: Windows 11-inspired desktop shell featuring a centered taskbar, Start menu, window snapping, and file explorer.
+* **`tools/`**: Bootable ISO generator (`grub-mkrescue`) and QEMU test scripts.
+
+## Clean-Room Policy
+All code in this repository is written strictly from public specifications and observable behavior. No proprietary source code is referenced or permitted.
+
+## Building & Testing
+
+### Prerequisites
+* `cmake` (>= 3.20)
+* `clang` / `gcc` (C++20 support)
+* `xorriso`, `grub-pc-bin` / `grub-efi`, and `qemu-system-x86_64` (for ISO boot testing)
+
+### Compile Workspace
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j\$(nproc 2>/dev/null || sysctl -n hw.ncpu)
+```
+
+## License
+Copyright (C) 2026 Brian Croner / Brians Software.  
+Licensed under the **GNU Affero General Public License v3.0 or later**. See [LICENSE](LICENSE) for full terms.
