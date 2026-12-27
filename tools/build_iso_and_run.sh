@@ -46,7 +46,7 @@ OBJS=()
 
 if command -v x86_64-elf-g++ >/dev/null 2>&1; then
     for s in "${ASM_SRCS[@]}"; do
-        obj="${BUILD_DIR}/$(basename "${s%.S}").o"
+        obj="${BUILD_DIR}/$(basename "${s%.S}")_asm.o"
         x86_64-elf-as "${s}" -o "${obj}"
         OBJS+=("${obj}")
     done
@@ -58,7 +58,7 @@ if command -v x86_64-elf-g++ >/dev/null 2>&1; then
     x86_64-elf-ld -n -T kernel/linker.ld -o "${KERNEL_ELF}" "${OBJS[@]}"
 else
     for s in "${ASM_SRCS[@]}"; do
-        obj="${BUILD_DIR}/$(basename "${s%.S}").o"
+        obj="${BUILD_DIR}/$(basename "${s%.S}")_asm.o"
         clang --target=x86_64-none-elf -c "${s}" -o "${obj}"
         OBJS+=("${obj}")
     done
