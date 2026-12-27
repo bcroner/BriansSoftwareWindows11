@@ -40,6 +40,7 @@ CPP_SRCS=(
     kernel/src/compositor.cpp
     kernel/src/framebuffer.cpp
     kernel/src/font8x16.cpp
+    kernel/src/runtime.cpp
 )
 
 OBJS=()
