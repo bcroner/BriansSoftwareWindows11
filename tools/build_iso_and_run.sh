@@ -31,6 +31,7 @@ CPP_SRCS=(
     kernel/src/keyboard.cpp
     kernel/src/mouse.cpp
     kernel/src/pmm.cpp
+    kernel/src/vmm.cpp
     kernel/src/ramfs.cpp
     kernel/src/pe_exec.cpp
     kernel/src/scheduler.cpp

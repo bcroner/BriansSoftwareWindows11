@@ -4,6 +4,7 @@
 #include "pe_exec.hpp"
 #include "ramfs.hpp"
 #include "pmm.hpp"
+#include "vmm.hpp"
 #include "usermode.hpp"
 #include "keyboard.hpp"
 
@@ -106,28 +107,27 @@ void mem_copy(void* dst, const void* src, size_t n) {
     for (size_t i = 0; i < n; ++i) d[i] = s[i];
 }
 
-// Emits a Ring-3 (CPL=3) Microsoft x64 ABI -> Linux/Kernel SYSCALL bridge stub into thunkBuf
-uint64_t build_ring3_thunk(uint8_t* thunkBuf, size_t& offset, const char* funcName) {
-    uint64_t entryAddr = reinterpret_cast<uint64_t>(thunkBuf + offset);
+void print_hex64(uint64_t val) {
+    const char* hex = "0123456789ABCDEF";
+    BriansKernel::console_print("0x");
+    for (int shift = 60; shift >= 0; shift -= 4) {
+        BriansKernel::console_putchar(hex[(val >> shift) & 0xF]);
+    }
+}
+
+uint64_t build_ring3_thunk(uint8_t* physThunkPage, uint64_t virtThunkBase, size_t& offset, const char* funcName) {
+    uint64_t virtEntry = virtThunkBase + offset;
     if (str_eq(funcName, "WriteConsoleText")) {
-        // MS x64 ABI passes arg1 in RCX; SYSCALL expects syscall_num=1 in RAX, arg1 in RDI
-        //   mov rdi, rcx             (48 89 CF)
-        //   mov eax, 1               (B8 01 00 00 00)
-        //   syscall                  (0F 05)
-        //   ret                      (C3)
         uint8_t code[] = { 0x48, 0x89, 0xCF, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x0F, 0x05, 0xC3 };
-        mem_copy(thunkBuf + offset, code, sizeof(code));
+        mem_copy(physThunkPage + offset, code, sizeof(code));
         offset += 16;
-        return entryAddr;
+        return virtEntry;
     }
     if (str_eq(funcName, "ExitProcess")) {
-        //   mov rdi, rcx             (48 89 CF)
-        //   xor eax, eax             (31 C0) -> SYS_EXIT = 0
-        //   syscall                  (0F 05)
         uint8_t code[] = { 0x48, 0x89, 0xCF, 0x31, 0xC0, 0x0F, 0x05 };
-        mem_copy(thunkBuf + offset, code, sizeof(code));
+        mem_copy(physThunkPage + offset, code, sizeof(code));
         offset += 16;
-        return entryAddr;
+        return virtEntry;
     }
     return 0;
 }
@@ -185,29 +185,22 @@ void pe_install_sample_exe() {
     secRdata->PointerToRawData = 0x400;
     secRdata->Characteristics = 0x40000040;
 
-    // Import Directory + 2 IAT slots (WriteConsoleText, ExitProcess)
     auto* imp = reinterpret_cast<ImportDesc*>(buf + 0x400);
     imp->OriginalFirstThunk = 0x2030;
     imp->Name = 0x2048;
     imp->FirstThunk = 0x2030;
 
-    *reinterpret_cast<uint64_t*>(buf + 0x430) = 0x2058; // IAT[0] -> WriteConsoleText
-    *reinterpret_cast<uint64_t*>(buf + 0x438) = 0x2070; // IAT[1] -> ExitProcess
+    *reinterpret_cast<uint64_t*>(buf + 0x430) = 0x2058;
+    *reinterpret_cast<uint64_t*>(buf + 0x438) = 0x2070;
     mem_copy(buf + 0x448, "kernel32.dll", 13);
     mem_copy(buf + 0x45A, "WriteConsoleText", 17);
     mem_copy(buf + 0x472, "ExitProcess", 12);
 
-    const char* msg = "[hello.exe @ CPL=3] Running in Ring-3 User Space via SYSCALL/SYSRET!\n";
+    const char* msg = "[hello.exe @ VA 0x140001000] Running in isolated CR3 + CPL=3 Ring-3!\n";
     size_t msgLen = 0;
     while (msg[msgLen] != '\0') ++msgLen;
     mem_copy(buf + 0x488, msg, msgLen + 1);
 
-    // .text @ RVA 0x1000 (Ring-3 User Mode code):
-    //   sub rsp, 0x28                 (48 83 EC 28)
-    //   lea rcx, [rip + 0x107D]       (48 8D 0D 7D 10 00 00) -> RVA 0x2088 (msg)
-    //   call qword ptr [rip + 0x101E] (FF 15 1E 10 00 00)    -> IAT[0] (WriteConsoleText)
-    //   xor ecx, ecx                  (31 C9)
-    //   call qword ptr [rip + 0x101E] (FF 15 1E 10 00 00)    -> IAT[1] (ExitProcess)
     uint8_t code[] = {
         0x48, 0x83, 0xEC, 0x28,
         0x48, 0x8D, 0x0D, 0x7D, 0x10, 0x00, 0x00,
@@ -234,57 +227,126 @@ bool pe_execute_buffer(const uint8_t* imageData, size_t imageSize) {
     const auto* opt = reinterpret_cast<const OptionalHeader64*>(imageData + dos->e_lfanew + 4 + sizeof(FileHeader));
     if (fh->Machine != 0x8664 || opt->Magic != 0x020B) return false;
 
-    auto* mappedBase = static_cast<uint8_t*>(kmalloc(opt->SizeOfImage));
-    auto* thunkPage  = static_cast<uint8_t*>(kmalloc(4096));
-    auto* userStack  = static_cast<uint8_t*>(kmalloc(8192));
-    if (!mappedBase || !thunkPage || !userStack) return false;
+    AddressSpace* procSpace = vmm_create_process_space();
+    if (!procSpace) {
+        console_print("[VMM Error] Failed to allocate per-process CR3 page tables.\n");
+        return false;
+    }
 
-    mem_zero(mappedBase, opt->SizeOfImage);
-    mem_zero(thunkPage, 4096);
+    uint64_t imageBase = opt->ImageBase ? opt->ImageBase : 0x0000000140000000ULL;
+    size_t numPages = (opt->SizeOfImage + 4095) / 4096;
+    if (numPages > 32) numPages = 32;
+
+    void* physPages[32] = {};
+    for (size_t p = 0; p < numPages; ++p) {
+        physPages[p] = pmm_alloc_page();
+        if (!physPages[p]) {
+            vmm_destroy_process_space(procSpace);
+            return false;
+        }
+        mem_zero(physPages[p], 4096);
+        vmm_map_user_page(procSpace, imageBase + p * 4096,
+                          reinterpret_cast<uint64_t>(physPages[p]), true);
+    }
+
+    auto write_image_bytes = [&](uint32_t rva, const void* src, size_t len) {
+        const auto* s = static_cast<const uint8_t*>(src);
+        for (size_t i = 0; i < len; ++i) {
+            uint32_t off = rva + static_cast<uint32_t>(i);
+            size_t pageIdx = off / 4096;
+            size_t pageOff = off % 4096;
+            if (pageIdx < numPages) {
+                static_cast<uint8_t*>(physPages[pageIdx])[pageOff] = s[i];
+            }
+        }
+    };
+
+    auto read_image_u64 = [&](uint32_t rva) -> uint64_t {
+        size_t pageIdx = rva / 4096;
+        size_t pageOff = rva % 4096;
+        if (pageIdx >= numPages || pageOff + 8 > 4096) return 0;
+        return *reinterpret_cast<const uint64_t*>(static_cast<uint8_t*>(physPages[pageIdx]) + pageOff);
+    };
+
+    auto read_image_cstr = [&](uint32_t rva, char* out, size_t maxLen) {
+        for (size_t i = 0; i + 1 < maxLen; ++i) {
+            uint32_t off = rva + static_cast<uint32_t>(i);
+            size_t pageIdx = off / 4096;
+            size_t pageOff = off % 4096;
+            if (pageIdx >= numPages) { out[i] = '\0'; return; }
+            char c = static_cast<char>(static_cast<uint8_t*>(physPages[pageIdx])[pageOff]);
+            out[i] = c;
+            if (c == '\0') return;
+        }
+        out[maxLen - 1] = '\0';
+    };
 
     size_t secOff = dos->e_lfanew + 4 + sizeof(FileHeader) + fh->SizeOfOptionalHeader;
     const auto* sections = reinterpret_cast<const SectionHeader*>(imageData + secOff);
     for (uint16_t i = 0; i < fh->NumberOfSections; ++i) {
-        if (sections[i].PointerToRawData + sections[i].SizeOfRawData <= imageSize &&
-            sections[i].VirtualAddress + sections[i].SizeOfRawData <= opt->SizeOfImage) {
-            mem_copy(mappedBase + sections[i].VirtualAddress,
-                     imageData + sections[i].PointerToRawData,
-                     sections[i].SizeOfRawData);
+        if (sections[i].PointerToRawData + sections[i].SizeOfRawData <= imageSize) {
+            write_image_bytes(sections[i].VirtualAddress,
+                              imageData + sections[i].PointerToRawData,
+                              sections[i].SizeOfRawData);
         }
     }
+
+    void* physThunkPage = pmm_alloc_page();
+    void* physStackPage = pmm_alloc_page();
+    mem_zero(physThunkPage, 4096);
+    mem_zero(physStackPage, 4096);
+
+    uint64_t virtThunkBase = imageBase + (numPages + 1) * 4096;
+    uint64_t virtStackBase = imageBase + (numPages + 3) * 4096;
+    vmm_map_user_page(procSpace, virtThunkBase, reinterpret_cast<uint64_t>(physThunkPage), false);
+    vmm_map_user_page(procSpace, virtStackBase, reinterpret_cast<uint64_t>(physStackPage), true);
 
     size_t thunkOff = 0;
     if (opt->NumberOfRvaAndSizes > 1 && opt->DataDirectory[1].VirtualAddress != 0) {
-        auto* imp = reinterpret_cast<ImportDesc*>(mappedBase + opt->DataDirectory[1].VirtualAddress);
-        while (imp->Name != 0 && imp->FirstThunk != 0) {
-            auto* thunk = reinterpret_cast<uint64_t*>(mappedBase + imp->FirstThunk);
-            while (*thunk != 0) {
-                uint64_t hintNameRva = *thunk & 0x7FFFFFFFULL;
-                const char* funcName = reinterpret_cast<const char*>(mappedBase + hintNameRva + 2);
-                uint64_t bridge = build_ring3_thunk(thunkPage, thunkOff, funcName);
+        uint32_t impRva = opt->DataDirectory[1].VirtualAddress;
+        while (true) {
+            uint32_t nameRva = static_cast<uint32_t>(read_image_u64(impRva + 12) & 0xFFFFFFFF);
+            uint32_t iatRva  = static_cast<uint32_t>(read_image_u64(impRva + 16) & 0xFFFFFFFF);
+            if (nameRva == 0 && iatRva == 0) break;
+
+            uint32_t curIat = iatRva;
+            while (true) {
+                uint64_t entry = read_image_u64(curIat);
+                if (entry == 0) break;
+                char funcName[64];
+                read_image_cstr(static_cast<uint32_t>(entry & 0x7FFFFFFFULL) + 2, funcName, sizeof(funcName));
+                uint64_t bridge = build_ring3_thunk(static_cast<uint8_t*>(physThunkPage), virtThunkBase, thunkOff, funcName);
                 if (bridge == 0) {
-                    console_print("[PE32+ Error] Unresolved Ring-3 import: ");
+                    console_print("[PE32+ Error] Unresolved symbol: ");
                     console_print(funcName);
                     console_putchar('\n');
-                    kfree(userStack);
-                    kfree(thunkPage);
-                    kfree(mappedBase);
                     return false;
                 }
-                *thunk = bridge;
-                ++thunk;
+                write_image_bytes(curIat, &bridge, sizeof(uint64_t));
+                curIat += 8;
             }
-            ++imp;
+            impRva += sizeof(ImportDesc);
         }
     }
 
-    uint64_t userRip = reinterpret_cast<uint64_t>(mappedBase + opt->AddressOfEntryPoint);
-    uint64_t userRsp = reinterpret_cast<uint64_t>(userStack + 8192);
-    usermode_exec_entry(userRip, userRsp);
+    console_print("[VMM] Isolated CR3 PML4=");
+    print_hex64(procSpace->pml4Phys);
+    console_print(" | Entry=");
+    print_hex64(imageBase + opt->AddressOfEntryPoint);
+    console_putchar('\n');
 
-    kfree(userStack);
-    kfree(thunkPage);
-    kfree(mappedBase);
+    uint64_t savedKernelCr3 = vmm_get_kernel_cr3();
+    vmm_switch_cr3(procSpace->pml4Phys);
+
+    usermode_exec_entry(imageBase + opt->AddressOfEntryPoint, virtStackBase + 4096);
+
+    vmm_switch_cr3(savedKernelCr3);
+
+    pmm_free_page(physStackPage);
+    pmm_free_page(physThunkPage);
+    for (size_t p = 0; p < numPages; ++p) pmm_free_page(physPages[p]);
+    vmm_destroy_process_space(procSpace);
+
     return true;
 }
 
