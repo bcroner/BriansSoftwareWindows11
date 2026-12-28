@@ -6,6 +6,7 @@
 #include "mouse.hpp"
 #include "pmm.hpp"
 #include "vmm.hpp"
+#include "vmm.hpp"
 #include "ramfs.hpp"
 #include "pe_exec.hpp"
 #include "scheduler.hpp"
@@ -64,6 +65,7 @@ extern "C" void kmain(uint32_t multiboot_magic, uint64_t multiboot_info_addr) {
     }
 
     BriansKernel::pmm_init(multiboot_info_addr);
+    BriansKernel::vmm_init();
     BriansKernel::vmm_init();
     BriansKernel::usermode_init();
     BriansKernel::ramfs_init();
