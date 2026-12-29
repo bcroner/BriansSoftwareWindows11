@@ -105,6 +105,14 @@ void idt_init() {
 
 } // namespace BriansKernel
 
+void print_hex64(uint64_t val) {
+    const char* hex = "0123456789ABCDEF";
+    BriansKernel::console_print("0x");
+    for (int i = 60; i >= 0; i -= 4) {
+        BriansKernel::console_putchar(hex[(val >> i) & 0xF]);
+    }
+}
+
 extern "C" uint64_t interrupt_dispatch(BriansKernel::InterruptFrame* frame) {
     uint64_t nextRsp = reinterpret_cast<uint64_t>(frame);
 
@@ -117,7 +125,17 @@ extern "C" uint64_t interrupt_dispatch(BriansKernel::InterruptFrame* frame) {
     } else if (frame->intNo == 44) {
         BriansKernel::mouse_handle_irq();
     } else if (frame->intNo < 32) {
-        BriansKernel::console_print("\n[KERNEL PANIC] CPU Exception Triggered!\n");
+        uint64_t cr2 = 0;
+        asm volatile("mov %%cr2, %0" : "=r"(cr2));
+        BriansKernel::console_print("\n[KERNEL PANIC] CPU Exception Vec=");
+        print_hex64(frame->intNo);
+        BriansKernel::console_print(" Err=");
+        print_hex64(frame->errCode);
+        BriansKernel::console_print("\n  RIP=");
+        print_hex64(frame->rip);
+        BriansKernel::console_print(" CR2=");
+        print_hex64(cr2);
+        BriansKernel::console_putchar('\n');
         while (true) {
             asm volatile("cli; hlt");
         }
