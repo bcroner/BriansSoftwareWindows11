@@ -5,6 +5,7 @@
 #include "ramfs.hpp"
 #include "pmm.hpp"
 #include "vmm.hpp"
+#include "scheduler.hpp"
 #include "usermode.hpp"
 #include "keyboard.hpp"
 
