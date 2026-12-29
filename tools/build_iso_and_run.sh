@@ -105,21 +105,28 @@ if [[ "${1:-}" == "--no-run" ]]; then
     exit 0
 fi
 
-# Auto-detect OVMF UEFI firmware on macOS Homebrew if BIOS El Torito isn't present
-QEMU_BIOS_ARGS=()
-for ovmf in \
-    "/opt/homebrew/share/qemu/edk2-x86_64-code.fd" \
-    "/usr/local/share/qemu/edk2-x86_64-code.fd" \
-    "/usr/share/OVMF/OVMF_CODE.fd"; do
-    if [[ -f "${ovmf}" ]]; then
-        QEMU_BIOS_ARGS=(-bios "${ovmf}")
-        break
-    fi
-done
+QEMU_FW_ARGS=()
+OVMF_LOCAL="build/edk2-x86_64-code.fd"
+if [[ ! -f "${OVMF_LOCAL}" ]]; then
+    for bz in \
+        "/opt/homebrew/share/qemu/edk2-x86_64-code.fd.bz2" \
+        "/usr/local/share/qemu/edk2-x86_64-code.fd.bz2"; do
+        if [[ -f "${bz}" ]]; then
+            bunzip2 -c "${bz}" > "${OVMF_LOCAL}"
+            break
+        fi
+    done
+fi
+
+if [[ -f "${OVMF_LOCAL}" ]]; then
+    QEMU_FW_ARGS=(-drive "if=pflash,format=raw,readonly=on,file=${OVMF_LOCAL}")
+elif [[ -f "/usr/share/OVMF/OVMF_CODE.fd" ]]; then
+    QEMU_FW_ARGS=(-drive "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE.fd")
+fi
 
 echo "[3/3] Booting ${ISO_FILE} + ${DISK_IMG} in QEMU..."
 qemu-system-x86_64 \
-    "${QEMU_BIOS_ARGS[@]}" \
+    "${QEMU_FW_ARGS[@]}" \
     -cdrom "${ISO_FILE}" \
     -drive file="${DISK_IMG}",format=raw,index=0,media=disk \
     -netdev user,id=net0 -device e1000,netdev=net0 \
