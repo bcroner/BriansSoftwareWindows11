@@ -329,6 +329,10 @@ void net_ping_gateway() {
         return;
     }
 
+    if (!g_dhcpLeased) {
+        net_dhcp_discover();
+    }
+
     uint8_t drain[1520];
     uint16_t drainLen = 0;
     while (e1000_poll_rx(drain, &drainLen)) {}
@@ -908,7 +912,7 @@ bool net_dns_lookup(const char* hostname, uint8_t outIp[4]) {
     // Send up to 3 attempts, waiting ~100 PIT timer interrupts (1 second) per attempt
     for (int retry = 0; retry < 3; ++retry) {
         e1000_send_raw(pkt, totLen);
-        for (int waitSpin = 0; waitSpin < 80000000; ++waitSpin) {
+        for (int waitSpin = 0; waitSpin < 8000000; ++waitSpin) {
             asm volatile("pause");
             while (e1000_poll_rx(rx, &rxLen)) {
                 if (rxLen < 54 || rx[12] != 0x08 || rx[13] != 0x00 || rx[23] != 17) continue;
