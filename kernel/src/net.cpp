@@ -866,7 +866,9 @@ bool net_dns_lookup(const char* hostname, uint8_t outIp[4]) {
     }
 
     if (!g_dhcpLeased) {
-        net_dhcp_discover();
+        g_localIp[0] = 10; g_localIp[1] = 0; g_localIp[2] = 2; g_localIp[3] = 15;
+        g_gatewayIp[0] = 10; g_gatewayIp[1] = 0; g_gatewayIp[2] = 2; g_gatewayIp[3] = 2;
+        g_dnsIp[0] = 10; g_dnsIp[1] = 0; g_dnsIp[2] = 2; g_dnsIp[3] = 3;
     }
 
     uint8_t drain[1520];
