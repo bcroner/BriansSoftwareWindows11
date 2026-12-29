@@ -16,7 +16,7 @@ if [[ ! -f "${DISK_IMG}" ]]; then
     dd if=/dev/zero of="${DISK_IMG}" bs=1M count=16 status=none
 fi
 
-echo "[1/3] Compiling bare-metal x86_64 kernel + Ring-3 PE + FAT32 + Compositor..."
+echo "[1/3] Compiling bare-metal x86_64 kernel..."
 CXXFLAGS="-std=c++20 -ffreestanding -O2 -Wall -Wextra -fno-exceptions -fno-rtti -mno-red-zone -Ikernel/include"
 
 ASM_SRCS=(
@@ -88,22 +88,38 @@ menuentry "BriansSoftwareWindows11 Pro (AGPLv3)" {
 GRUBCFG
 
 echo "[2/3] Generating bootable ISO image..."
+GRUB_MKRESCUE=""
 if command -v grub-mkrescue >/dev/null 2>&1; then
-    grub-mkrescue -o "${ISO_FILE}" "${ISO_ROOT}"
+    GRUB_MKRESCUE="grub-mkrescue"
 elif command -v x86_64-elf-grub-mkrescue >/dev/null 2>&1; then
-    x86_64-elf-grub-mkrescue -o "${ISO_FILE}" "${ISO_ROOT}"
+    GRUB_MKRESCUE="x86_64-elf-grub-mkrescue"
 else
     echo "[ERROR] grub-mkrescue not found."
     exit 1
 fi
+
+"${GRUB_MKRESCUE}" -o "${ISO_FILE}" "${ISO_ROOT}"
 
 if [[ "${1:-}" == "--no-run" ]]; then
     echo "[3/3] --no-run specified; ISO built at ${ISO_FILE}."
     exit 0
 fi
 
+# Auto-detect OVMF UEFI firmware on macOS Homebrew if BIOS El Torito isn't present
+QEMU_BIOS_ARGS=()
+for ovmf in \
+    "/opt/homebrew/share/qemu/edk2-x86_64-code.fd" \
+    "/usr/local/share/qemu/edk2-x86_64-code.fd" \
+    "/usr/share/OVMF/OVMF_CODE.fd"; do
+    if [[ -f "${ovmf}" ]]; then
+        QEMU_BIOS_ARGS=(-bios "${ovmf}")
+        break
+    fi
+done
+
 echo "[3/3] Booting ${ISO_FILE} + ${DISK_IMG} in QEMU..."
 qemu-system-x86_64 \
+    "${QEMU_BIOS_ARGS[@]}" \
     -cdrom "${ISO_FILE}" \
     -drive file="${DISK_IMG}",format=raw,index=0,media=disk \
     -netdev user,id=net0 -device e1000,netdev=net0 \
