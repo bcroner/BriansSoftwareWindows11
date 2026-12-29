@@ -62,7 +62,9 @@ volatile uint8_t* g_mmioBase = nullptr;
 bool g_nicReady = false;
 uint8_t g_mac[6] = {0x52, 0x54, 0x00, 0x12, 0x34, 0x56};
 uint8_t g_localIp[4]   = {10, 0, 2, 15}; // QEMU SLIRP guest IP
-uint8_t g_gatewayIp[4] = {10, 0, 2, 2};  // QEMU SLIRP gateway IP
+uint8_t g_gatewayIp[4] = {10, 0, 2, 2};
+uint8_t g_gatewayMac[6] = {};
+bool    g_hasGatewayMac = false;  // QEMU SLIRP gateway IP
 
 E1000RxDesc* g_rxDescs = nullptr;
 uint8_t*     g_rxBufs[NUM_RX_DESC];
@@ -398,8 +400,6 @@ namespace {
 
 uint8_t g_subnetMask[4] = {255, 255, 255, 0};
 uint8_t g_dnsIp[4]      = {10, 0, 2, 3};
-uint8_t g_gatewayMac[6] = {};
-bool    g_hasGatewayMac = false;
 bool    g_dhcpLeased    = false;
 
 void print_ipv4(const uint8_t ip[4]) {
