@@ -53,10 +53,13 @@ AddressSpace* vmm_create_process_space() {
     }
     space->pml4Phys = reinterpret_cast<uint64_t>(procPml4);
 
-    // Clone kernel identity map (PML4[0]) into private PDPT/PDs with U/S=0 (Supervisor-Only)
-    // so Ring-3 processes cannot read/modify kernel memory directly, while SYSCALL/interrupts
-    // still have valid kernel mappings in CR3 without triple-faulting!
+    // Clone all active kernel/UEFI PML4 entries so high-memory UEFI GOP framebuffer & MMIO stay valid
     const auto* kernPml4 = reinterpret_cast<const uint64_t*>(g_kernelCr3 & ~0xFFFULL);
+    for (size_t i = 0; i < 512; ++i) {
+        procPml4[i] = kernPml4[i];
+    }
+
+    // Clone PML4[0] into private PDPT & PDs so user mappings at 0x0000000140000000 never leak into kernel CR3
     if (kernPml4[0] & PAGE_PRESENT) {
         const auto* kernPdpt = reinterpret_cast<const uint64_t*>(kernPml4[0] & ~0xFFFULL);
         uint64_t* procPdpt = alloc_table(space);
@@ -64,23 +67,19 @@ AddressSpace* vmm_create_process_space() {
             vmm_destroy_process_space(space);
             return nullptr;
         }
-        procPml4[0] = reinterpret_cast<uint64_t>(procPdpt) | PAGE_PRESENT | PAGE_WRITE;
+        procPml4[0] = reinterpret_cast<uint64_t>(procPdpt) | PAGE_PRESENT | PAGE_WRITE | PAGE_USER;
 
-        for (size_t i = 0; i < 4; ++i) {
-            if (kernPdpt[i] & PAGE_PRESENT) {
-                const auto* kernPd = reinterpret_cast<const uint64_t*>(kernPdpt[i] & ~0xFFFULL);
-                uint64_t* procPd = alloc_table(space);
-                if (!procPd) {
-                    vmm_destroy_process_space(space);
-                    return nullptr;
-                }
-                procPdpt[i] = reinterpret_cast<uint64_t>(procPd) | PAGE_PRESENT | PAGE_WRITE;
-                for (size_t j = 0; j < 512; ++j) {
-                    // Strip PAGE_USER (bit 2) so kernel/MMIO pages are Ring-0 only
-                    procPd[j] = kernPd[j] & ~PAGE_USER;
-                }
-            }
+        for (size_t i = 0; i < 512; ++i) {
+            procPdpt[i] = kernPdpt[i];
         }
+
+        // Give PDPT[5] (0x140000000 .. 0x17FFFFFFF) a clean private Page Directory
+        uint64_t* userPd = alloc_table(space);
+        if (!userPd) {
+            vmm_destroy_process_space(space);
+            return nullptr;
+        }
+        procPdpt[5] = reinterpret_cast<uint64_t>(userPd) | PAGE_PRESENT | PAGE_WRITE | PAGE_USER;
     }
 
     return space;
@@ -117,7 +116,6 @@ bool vmm_map_user_page(AddressSpace* space, uint64_t virtAddr, uint64_t physAddr
         pdpt[pdptIdx] = reinterpret_cast<uint64_t>(pd) | dirFlags;
     }
 
-    // If PD entry was a 2MiB huge kernel page, split/replace with a 4KiB PT for fine-grained user isolation
     uint64_t* pt = nullptr;
     if ((pd[pdIdx] & PAGE_PRESENT) && !(pd[pdIdx] & PAGE_HUGE)) {
         pd[pdIdx] |= PAGE_USER;

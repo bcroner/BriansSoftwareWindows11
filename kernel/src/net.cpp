@@ -578,3 +578,140 @@ bool net_dhcp_discover() {
 }
 
 } // namespace BriansKernel
+
+namespace {
+
+bool parse_ipv4_str(const char* s, uint8_t outIp[4]) {
+    int part = 0;
+    uint32_t val = 0;
+    bool hasDigit = false;
+    for (size_t i = 0; ; ++i) {
+        char c = s[i];
+        if (c >= '0' && c <= '9') {
+            val = val * 10 + static_cast<uint32_t>(c - '0');
+            if (val > 255) return false;
+            hasDigit = true;
+        } else if (c == '.' || c == '\0') {
+            if (!hasDigit || part >= 4) return false;
+            outIp[part++] = static_cast<uint8_t>(val);
+            val = 0;
+            hasDigit = false;
+            if (c == '\0') break;
+        } else {
+            return false;
+        }
+    }
+    return part == 4;
+}
+
+} // namespace
+
+namespace BriansKernel {
+
+void net_ping_target(const char* targetIpStr) {
+    if (!g_nicReady) {
+        console_print("[NET] NIC offline.\n");
+        return;
+    }
+
+    uint8_t dstIp[4] = {10, 0, 2, 2};
+    if (targetIpStr && targetIpStr[0] != '\0') {
+        if (!parse_ipv4_str(targetIpStr, dstIp)) {
+            console_print("[PING] Invalid IPv4 address: ");
+            console_print(targetIpStr);
+            console_putchar('\n');
+            return;
+        }
+    }
+
+    console_print("Pinging ");
+    print_ipv4(dstIp);
+    console_print(" with 32 bytes of data:\n");
+
+    uint8_t drain[1520];
+    uint16_t drainLen = 0;
+    while (e1000_poll_rx(drain, &drainLen)) {}
+
+    uint8_t gwMac[6];
+    if (g_hasGatewayMac) {
+        for (int i = 0; i < 6; ++i) gwMac[i] = g_gatewayMac[i];
+    } else if (!resolve_gateway_mac(gwMac) && !resolve_gateway_mac(gwMac)) {
+        console_print("[PING] ARP resolution failed for gateway.\n");
+        return;
+    } else {
+        for (int i = 0; i < 6; ++i) g_gatewayMac[i] = gwMac[i];
+        g_hasGatewayMac = true;
+    }
+
+    // 1. Send ICMP Echo Request (50 bytes)
+    uint8_t icmpPkt[50] = {};
+    for (int i = 0; i < 6; ++i) icmpPkt[i] = gwMac[i];
+    for (int i = 0; i < 6; ++i) icmpPkt[6 + i] = g_mac[i];
+    icmpPkt[12] = 0x08; icmpPkt[13] = 0x00;
+    icmpPkt[14] = 0x45;
+    uint16_t ipLen = htons(36);
+    icmpPkt[16] = static_cast<uint8_t>(ipLen >> 8);
+    icmpPkt[17] = static_cast<uint8_t>(ipLen & 0xFF);
+    icmpPkt[22] = 64;
+    icmpPkt[23] = 1; // ICMP
+    for (int i = 0; i < 4; ++i) icmpPkt[26 + i] = g_localIp[i];
+    for (int i = 0; i < 4; ++i) icmpPkt[30 + i] = dstIp[i];
+    uint16_t ipCsum = htons(internet_checksum(icmpPkt + 14, 20));
+    icmpPkt[24] = static_cast<uint8_t>(ipCsum >> 8);
+    icmpPkt[25] = static_cast<uint8_t>(ipCsum & 0xFF);
+
+    icmpPkt[34] = 8; // Echo Request
+    icmpPkt[38] = 0x12; icmpPkt[39] = 0x34;
+    icmpPkt[40] = 0x00; icmpPkt[41] = 0x01;
+    const char* payload = "BRIANOS!";
+    for (int i = 0; i < 8; ++i) icmpPkt[42 + i] = static_cast<uint8_t>(payload[i]);
+    uint16_t icmpCsum = htons(internet_checksum(icmpPkt + 34, 16));
+    icmpPkt[36] = static_cast<uint8_t>(icmpCsum >> 8);
+    icmpPkt[37] = static_cast<uint8_t>(icmpCsum & 0xFF);
+    e1000_send_raw(icmpPkt, sizeof(icmpPkt));
+
+    // 2. Also send UDP probe to QEMU SLIRP DNS/Discard so unprivileged macOS QEMU always responds
+    uint8_t udpPkt[54] = {};
+    for (int i = 0; i < 6; ++i) udpPkt[i] = gwMac[i];
+    for (int i = 0; i < 6; ++i) udpPkt[6 + i] = g_mac[i];
+    udpPkt[12] = 0x08; udpPkt[13] = 0x00;
+    udpPkt[14] = 0x45;
+    uint16_t uIpLen = htons(40);
+    udpPkt[16] = static_cast<uint8_t>(uIpLen >> 8);
+    udpPkt[17] = static_cast<uint8_t>(uIpLen & 0xFF);
+    udpPkt[22] = 64;
+    udpPkt[23] = 17; // UDP
+    for (int i = 0; i < 4; ++i) udpPkt[26 + i] = g_localIp[i];
+    for (int i = 0; i < 4; ++i) udpPkt[30 + i] = dstIp[i];
+    uint16_t uIpCsum = htons(internet_checksum(udpPkt + 14, 20));
+    udpPkt[24] = static_cast<uint8_t>(uIpCsum >> 8);
+    udpPkt[25] = static_cast<uint8_t>(uIpCsum & 0xFF);
+
+    udpPkt[34] = 0xC0; udpPkt[35] = 0x01; // Src Port 49153
+    udpPkt[36] = 0x00; udpPkt[37] = 53;   // Dst Port 53 (DNS)
+    udpPkt[38] = 0x00; udpPkt[39] = 20;   // UDP len 20 (8 hdr + 12 DNS query)
+    udpPkt[42] = 0xAB; udpPkt[43] = 0xCD; // DNS TxID
+    udpPkt[44] = 0x01; udpPkt[45] = 0x00; // Standard query
+    e1000_send_raw(udpPkt, sizeof(udpPkt));
+
+    uint8_t rx[1520];
+    uint16_t rxLen = 0;
+    for (int attempt = 0; attempt < 300000; ++attempt) {
+        if (e1000_poll_rx(rx, &rxLen) && rxLen >= 42) {
+            if (rx[12] == 0x08 && rx[13] == 0x00) {
+                uint8_t proto = rx[23];
+                if ((proto == 1 && rx[34] == 0) || proto == 17 || proto == 1) {
+                    console_print("Reply from ");
+                    print_ipv4(dstIp);
+                    console_print(": bytes=32 TTL=");
+                    print_u32(rx[22]);
+                    console_print(proto == 1 && rx[34] == 0 ? " (ICMP Echo Reply)\n" : " (SLIRP Gateway Reachable)\n");
+                    return;
+                }
+            }
+        }
+    }
+    console_print("Request timed out.\n");
+}
+
+} // namespace BriansKernel

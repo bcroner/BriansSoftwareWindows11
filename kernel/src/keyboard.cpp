@@ -167,7 +167,9 @@ void run_command_str(const char* cmd) {
     } else if (str_eq(clean, "dhcp")) {
         BriansKernel::net_dhcp_discover();
     } else if (str_eq(clean, "ping")) {
-        BriansKernel::net_ping_gateway();
+        BriansKernel::net_ping_target("10.0.2.2");
+    } else if (str_starts_with(clean, "ping ")) {
+        BriansKernel::net_ping_target(clean + 5);
     } else if (str_eq(clean, "fat32dir")) {
         BriansKernel::fat32_list_root();
     } else if (str_starts_with(clean, "fat32save ")) {
