@@ -918,8 +918,8 @@ bool net_dns_lookup(const char* hostname, uint8_t outIp[4]) {
     // Send up to 3 attempts, waiting ~100 PIT timer interrupts (1 second) per attempt
     for (int retry = 0; retry < 3; ++retry) {
         e1000_send_raw(pkt, totLen);
-        for (int waitTick = 0; waitTick < 100; ++waitTick) {
-            asm volatile("hlt");
+        for (int waitSpin = 0; waitSpin < 500000; ++waitSpin) {
+            asm volatile("pause");
             while (e1000_poll_rx(rx, &rxLen)) {
                 if (rxLen < 54 || rx[12] != 0x08 || rx[13] != 0x00 || rx[23] != 17) continue;
                 uint16_t dstPort = (static_cast<uint16_t>(rx[36]) << 8) | rx[37];
