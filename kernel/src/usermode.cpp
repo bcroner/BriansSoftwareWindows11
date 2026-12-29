@@ -153,10 +153,16 @@ uint64_t syscall_dispatch_c(uint64_t syscallNum, uint64_t arg1, uint64_t arg2, u
             static_cast<uint32_t>(arg5));
         return 1;
     }
-    if (syscallNum == 10) { // SYS_SLEEP_TICKS(ticks)
-        uint64_t target = g_kernel_tick_counter + arg1;
-        while (g_kernel_tick_counter < target) {
-            asm volatile("sti; hlt");
+    if (syscallNum == 10) { // SYS_SLEEP_TICKS(ticks) via TSC (~15M cycles per 10ms tick)
+        uint64_t totalCycles = arg1 * 15000000ULL;
+        uint32_t lo = 0, hi = 0;
+        asm volatile("rdtsc" : "=a"(lo), "=d"(hi));
+        uint64_t start = (static_cast<uint64_t>(hi) << 32) | lo;
+        while (true) {
+            asm volatile("rdtsc" : "=a"(lo), "=d"(hi));
+            uint64_t now = (static_cast<uint64_t>(hi) << 32) | lo;
+            if (now - start >= totalCycles) break;
+            asm volatile("pause");
         }
         return 1;
     }
