@@ -371,8 +371,11 @@ void console_print(const char* str) {
     }
 }
 
+extern "C" volatile uint64_t g_kernel_tick_counter;
+
 void desktop_tick_timer() {
     ++g_ticks;
+    g_kernel_tick_counter = g_ticks;
     scheduler_on_timer_tick();
     if (!g_fb.available || (g_ticks % 100) != 0) return;
 

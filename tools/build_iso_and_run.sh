@@ -90,7 +90,15 @@ menuentry "BriansSoftwareWindows11 Pro (AGPLv3)" {
 }
 GRUBCFG
 
-echo "[2/3] Generating bootable ISO image..."
+if command -v clang++ >/dev/null 2>&1 && command -v lld-link >/dev/null 2>&1; then
+    echo "[1.5/3] Cross-compiling standalone Win32 PE32+ SYSINFO.EXE..."
+    llvm-dlltool -m i386:x86-64 -d user_apps/kernel32_stub.def -l build/kernel32_stub.lib
+    clang++ --target=x86_64-pc-windows-msvc -O2 -ffreestanding -fno-exceptions -fno-rtti -mno-stack-arg-probe -c user_apps/sysinfo_app.cpp -o build/sysinfo_app.obj
+    lld-link /SUBSYSTEM:CONSOLE /ENTRY:mainCRTStartup /NODEFAULTLIB /FIXED /BASE:0x140000000 /OUT:build/SYSINFO.EXE build/sysinfo_app.obj build/kernel32_stub.lib
+    python3 tools/inject_fat32.py "${DISK_IMG}" build/SYSINFO.EXE SYSINFO.EXE
+fi
+
+echo "[2/3] Generating bootable ISO image..." 
 GRUB_MKRESCUE=""
 if command -v grub-mkrescue >/dev/null 2>&1; then
     GRUB_MKRESCUE="grub-mkrescue"

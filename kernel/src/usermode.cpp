@@ -78,6 +78,8 @@ uint64_t g_saved_kernel_rsp = 0;
 void syscall_entry_stub();
 void enter_ring3_trampoline(uint64_t user_rip, uint64_t user_rsp);
 
+volatile uint64_t g_kernel_tick_counter = 0;
+
 uint64_t syscall_dispatch_c(uint64_t syscallNum, uint64_t arg1) {
     if (syscallNum == 1) { // SYS_WRITE_CONSOLE
         const char* msg = reinterpret_cast<const char*>(arg1);
@@ -85,6 +87,9 @@ uint64_t syscall_dispatch_c(uint64_t syscallNum, uint64_t arg1) {
             BriansKernel::console_print(msg);
         }
         return 1;
+    }
+    if (syscallNum == 2) { // SYS_GET_TICKS
+        return g_kernel_tick_counter;
     }
     return 0; // SYS_EXIT
 }

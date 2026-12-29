@@ -123,6 +123,13 @@ uint64_t build_ring3_thunk(uint8_t* physThunkPage, uint64_t virtThunkBase, size_
         offset += 16;
         return virtEntry;
     }
+    if (str_eq(funcName, "GetSystemTicks")) {
+        // mov eax, 2; syscall; ret
+        uint8_t code[] = { 0xB8, 0x02, 0x00, 0x00, 0x00, 0x0F, 0x05, 0xC3 };
+        mem_copy(physThunkPage + offset, code, sizeof(code));
+        offset += 16;
+        return virtEntry;
+    }
     if (str_eq(funcName, "ExitProcess")) {
         uint8_t code[] = { 0x48, 0x89, 0xCF, 0x31, 0xC0, 0x0F, 0x05 };
         mem_copy(physThunkPage + offset, code, sizeof(code));
@@ -309,9 +316,11 @@ bool pe_execute_buffer(const uint8_t* imageData, size_t imageSize) {
             uint32_t iatRva  = static_cast<uint32_t>(read_image_u64(impRva + 16) & 0xFFFFFFFF);
             if (nameRva == 0 && iatRva == 0) break;
 
+            uint32_t oftRva = static_cast<uint32_t>(read_image_u64(impRva) & 0xFFFFFFFF);
+            uint32_t curLookup = oftRva ? oftRva : iatRva;
             uint32_t curIat = iatRva;
             while (true) {
-                uint64_t entry = read_image_u64(curIat);
+                uint64_t entry = read_image_u64(curLookup);
                 if (entry == 0) break;
                 char funcName[64];
                 read_image_cstr(static_cast<uint32_t>(entry & 0x7FFFFFFFULL) + 2, funcName, sizeof(funcName));
@@ -323,6 +332,7 @@ bool pe_execute_buffer(const uint8_t* imageData, size_t imageSize) {
                     return false;
                 }
                 write_image_bytes(curIat, &bridge, sizeof(uint64_t));
+                curLookup += 8;
                 curIat += 8;
             }
             impRva += sizeof(ImportDesc);
