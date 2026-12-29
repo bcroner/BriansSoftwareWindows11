@@ -3,22 +3,17 @@
 
 #pragma once
 #include <stdint.h>
+#include <stddef.h>
 
 namespace BriansKernel {
-
-struct TaskControlBlock {
-    uint32_t pid;
-    char     name[32];
-    uint64_t rsp;
-    uint64_t ticksRun;
-    bool     active;
-    TaskControlBlock* next;
-};
 
 void scheduler_init();
 void scheduler_spawn(const char* name, void (*entryPoint)());
 void scheduler_yield();
 void scheduler_on_timer_tick();
 void scheduler_print_tasks();
+uint64_t scheduler_get_preempt_count();
 
 } // namespace BriansKernel
+
+extern "C" uint64_t scheduler_preempt_irq0(uint64_t currentRsp);

@@ -5,22 +5,53 @@
 #include "pmm.hpp"
 #include "keyboard.hpp"
 
-extern "C" void switch_task_context(uint64_t* old_rsp, uint64_t new_rsp);
-
 namespace {
 
-BriansKernel::TaskControlBlock* g_currentTask = nullptr;
-BriansKernel::TaskControlBlock* g_taskListHead = nullptr;
-uint32_t g_nextPid = 1;
-bool g_schedulerReady = false;
+constexpr size_t MAX_TASKS = 8;
+constexpr size_t STACK_SIZE = 8192;
 
-void str_copy(char* dst, const char* src, size_t maxLen) {
-    size_t i = 0;
-    while (i + 1 < maxLen && src[i] != '\0') {
-        dst[i] = src[i];
-        ++i;
+// Matches exact push/pop order in irq0_stub + CPU hardware iretq frame
+struct [[gnu::packed]] InterruptTrapFrame {
+    uint64_t r15, r14, r13, r12, r11, r10, r9, r8;
+    uint64_t rbp, rdi, rsi, rdx, rcx, rbx, rax;
+    uint64_t rip;
+    uint64_t cs;
+    uint64_t rflags;
+    uint64_t rsp;
+    uint64_t ss;
+};
+
+struct Task {
+    uint32_t pid;
+    const char* name;
+    uint64_t rsp;
+    uint8_t* stackBase;
+    uint64_t cpuTicks;
+    bool active;
+};
+
+Task     g_tasks[MAX_TASKS];
+size_t   g_taskCount = 0;
+size_t   g_currentIdx = 0;
+uint64_t g_preemptCount = 0;
+bool     g_schedulerReady = false;
+
+volatile uint64_t g_workerACycles = 0;
+volatile uint64_t g_workerBCycles = 0;
+
+// Uncooperative CPU-bound worker threads (no yield() calls — preempted purely by IRQ0!)
+void preemptive_worker_a() {
+    while (true) {
+        ++g_workerACycles;
+        asm volatile("pause");
     }
-    dst[i] = '\0';
+}
+
+void preemptive_worker_b() {
+    while (true) {
+        ++g_workerBCycles;
+        asm volatile("pause");
+    }
 }
 
 void print_u64(uint64_t val) {
@@ -34,95 +65,115 @@ void print_u64(uint64_t val) {
         buf[idx++] = static_cast<char>('0' + (val % 10));
         val /= 10;
     }
-    while (idx > 0) {
-        BriansKernel::console_putchar(buf[--idx]);
-    }
-}
-
-void system_idle_worker() {
-    while (true) {
-        BriansKernel::scheduler_yield();
-        asm volatile("hlt");
-    }
+    while (idx > 0) BriansKernel::console_putchar(buf[--idx]);
 }
 
 } // namespace
 
+extern "C" uint64_t scheduler_preempt_irq0(uint64_t currentRsp) {
+    if (!g_schedulerReady || g_taskCount <= 1) {
+        return currentRsp;
+    }
+
+    // Save current task's interrupted RSP
+    g_tasks[g_currentIdx].rsp = currentRsp;
+    g_tasks[g_currentIdx].cpuTicks++;
+
+    // Round-robin pick next active task
+    size_t next = (g_currentIdx + 1) % g_taskCount;
+    for (size_t i = 0; i < g_taskCount; ++i) {
+        if (g_tasks[next].active) break;
+        next = (next + 1) % g_taskCount;
+    }
+
+    if (next != g_currentIdx) {
+        g_currentIdx = next;
+        ++g_preemptCount;
+    }
+
+    return g_tasks[g_currentIdx].rsp;
+}
+
 namespace BriansKernel {
 
 void scheduler_init() {
-    auto* bootTask = static_cast<TaskControlBlock*>(kmalloc(sizeof(TaskControlBlock)));
-    if (!bootTask) return;
+    for (size_t i = 0; i < MAX_TASKS; ++i) {
+        g_tasks[i] = {0, "", 0, nullptr, 0, false};
+    }
 
-    bootTask->pid = g_nextPid++;
-    str_copy(bootTask->name, "SystemShell (Kernel)", sizeof(bootTask->name));
-    bootTask->rsp = 0;
-    bootTask->ticksRun = 0;
-    bootTask->active = true;
-    bootTask->next = bootTask;
+    // PID 0: Main Kernel Idle & Desktop Shell Thread
+    g_tasks[0] = {0, "kernel_desktop", 0, nullptr, 0, true};
+    g_taskCount = 1;
+    g_currentIdx = 0;
 
-    g_currentTask = bootTask;
-    g_taskListHead = bootTask;
+    // Spawn two uncooperative CPU-bound worker threads preempted purely by IRQ0
+    scheduler_spawn("preempt_worker_a", preemptive_worker_a);
+    scheduler_spawn("preempt_worker_b", preemptive_worker_b);
+
     g_schedulerReady = true;
-
-    scheduler_spawn("IdleWorker.sys", system_idle_worker);
 }
 
 void scheduler_spawn(const char* name, void (*entryPoint)()) {
-    if (!g_schedulerReady || !entryPoint) return;
+    if (g_taskCount >= MAX_TASKS) return;
 
-    auto* tcb = static_cast<TaskControlBlock*>(kmalloc(sizeof(TaskControlBlock)));
-    auto* stackBase = static_cast<uint8_t*>(kmalloc(8192));
-    if (!tcb || !stackBase) return;
+    auto* stack = static_cast<uint8_t*>(kmalloc(STACK_SIZE));
+    if (!stack) return;
 
-    tcb->pid = g_nextPid++;
-    str_copy(tcb->name, name, sizeof(tcb->name));
-    tcb->ticksRun = 0;
-    tcb->active = true;
+    uint64_t stackTop = reinterpret_cast<uint64_t>(stack + STACK_SIZE);
+    uint64_t frameAddr = stackTop - sizeof(InterruptTrapFrame);
+    auto* frame = reinterpret_cast<InterruptTrapFrame*>(frameAddr);
 
-    uint64_t* sp = reinterpret_cast<uint64_t*>(stackBase + 8192);
-    *(--sp) = reinterpret_cast<uint64_t>(entryPoint);
-    *(--sp) = 0; // rbp
-    *(--sp) = 0; // rbx
-    *(--sp) = 0; // r12
-    *(--sp) = 0; // r13
-    *(--sp) = 0; // r14
-    *(--sp) = 0; // r15
-    tcb->rsp = reinterpret_cast<uint64_t>(sp);
+    frame->r15 = 0; frame->r14 = 0; frame->r13 = 0; frame->r12 = 0;
+    frame->r11 = 0; frame->r10 = 0; frame->r9  = 0; frame->r8  = 0;
+    frame->rbp = 0; frame->rdi = 0; frame->rsi = 0; frame->rdx = 0;
+    frame->rcx = 0; frame->rbx = 0; frame->rax = 0;
 
-    tcb->next = g_taskListHead->next;
-    g_taskListHead->next = tcb;
+    frame->rip    = reinterpret_cast<uint64_t>(entryPoint);
+    frame->cs     = 0x08;     // Ring-0 64-bit Kernel Code Segment
+    frame->rflags = 0x202;    // IF=1 (Interrupts Enabled) + Reserved bit 1
+    frame->rsp    = stackTop; // Thread stack pointer on iretq
+    frame->ss     = 0x10;     // Ring-0 Kernel Data Segment
+
+    uint32_t pid = static_cast<uint32_t>(g_taskCount);
+    g_tasks[g_taskCount] = {pid, name, frameAddr, stack, 0, true};
+    ++g_taskCount;
 }
 
 void scheduler_yield() {
-    if (!g_schedulerReady || !g_currentTask || g_currentTask->next == g_currentTask) return;
-
-    TaskControlBlock* prev = g_currentTask;
-    TaskControlBlock* next = g_currentTask->next;
-    g_currentTask = next;
-
-    switch_task_context(&prev->rsp, next->rsp);
+    // Hardware PIT IRQ0 drives preemption automatically; yield simply waits for next interrupt
+    asm volatile("hlt");
 }
 
 void scheduler_on_timer_tick() {
-    if (!g_schedulerReady || !g_currentTask) return;
-    g_currentTask->ticksRun++;
+    // Tick accounting handled inside scheduler_preempt_irq0
+}
+
+uint64_t scheduler_get_preempt_count() {
+    return g_preemptCount;
 }
 
 void scheduler_print_tasks() {
-    if (!g_taskListHead) return;
-    console_print("PID   STATE     CPU_TICKS   PROCESS NAME\n");
-    console_print("-------------------------------------------------\n");
-    TaskControlBlock* curr = g_taskListHead;
-    do {
-        print_u64(curr->pid);
-        console_print("     RUNNING   ");
-        print_u64(curr->ticksRun);
-        console_print("          ");
-        console_print(curr->name);
+    console_print("Preemptive Scheduler (IRQ0 100Hz) | Context Switches: ");
+    print_u64(g_preemptCount);
+    console_putchar('\n');
+
+    for (size_t i = 0; i < g_taskCount; ++i) {
+        if (!g_tasks[i].active) continue;
+        console_print("  PID ");
+        print_u64(g_tasks[i].pid);
+        console_print(" | ");
+        console_print(g_tasks[i].name);
+        console_print(" | Ticks: ");
+        print_u64(g_tasks[i].cpuTicks);
+        if (i == 1) {
+            console_print(" | Cycles: ");
+            print_u64(g_workerACycles);
+        } else if (i == 2) {
+            console_print(" | Cycles: ");
+            print_u64(g_workerBCycles);
+        }
         console_putchar('\n');
-        curr = curr->next;
-    } while (curr && curr != g_taskListHead);
+    }
 }
 
 } // namespace BriansKernel
