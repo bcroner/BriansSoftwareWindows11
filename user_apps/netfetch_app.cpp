@@ -35,6 +35,12 @@ static void append_u32(char* dst, size_t& pos, uint32_t val) {
     }
 }
 
+extern "C" void* memset(void* dst, int val, size_t len) {
+    auto* p = static_cast<uint8_t*>(dst);
+    for (size_t i = 0; i < len; ++i) p[i] = static_cast<uint8_t>(val);
+    return dst;
+}
+
 extern "C" void mainCRTStartup() {
     WriteConsoleText("\n[NETFETCH.EXE] Ring-3 User-Mode Network + FAT32 App\n");
     WriteConsoleText("[NETFETCH.EXE] Calling SYSCALL #5 DnsLookupHost(\"example.com\")...\n");
