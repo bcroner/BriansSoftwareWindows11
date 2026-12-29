@@ -324,6 +324,10 @@ bool net_init() {
                 g_txDescs[i].status = 1;
             }
 
+            // Disable RX and TX engines before reprogramming RDBAL/TDBAL (Intel 82540EM spec)
+            mmio_write32(REG_RCTL, 0);
+            mmio_write32(REG_TCTL, 0);
+
             mmio_write32(REG_RDBAL, static_cast<uint32_t>(reinterpret_cast<uint64_t>(g_rxDescs) & 0xFFFFFFFF));
             mmio_write32(REG_RDBAH, 0);
             mmio_write32(REG_RDLEN, NUM_RX_DESC * sizeof(E1000RxDesc));
