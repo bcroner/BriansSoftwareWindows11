@@ -75,12 +75,12 @@ uint8_t*     g_txBufs[NUM_TX_DESC];
 uint16_t     g_txCur = 0;
 
 inline void outl(uint16_t port, uint32_t val) {
-    asm volatile("outl %0, %1" : : "a"(val), "Nd"(port);
+    asm volatile("outl %0, %1" : : "a"(val), "Nd"(port));
 }
 
 inline uint32_t inl(uint16_t port) {
     uint32_t ret;
-    asm volatile("inl %1, %0" : "=a"(ret) : "Nd"(port);
+    asm volatile("inl %1, %0" : "=a"(ret) : "Nd"(port));
     return ret;
 }
 
@@ -113,7 +113,7 @@ inline uint32_t mmio_read32(uint32_t reg) {
 }
 
 uint16_t e1000_read_eeprom(uint8_t addr) {
-    mmio_write32(REG_EERD, 1U | (static_cast<uint32_t>(addr) << 8);
+    mmio_write32(REG_EERD, 1U | (static_cast<uint32_t>(addr) << 8));
     for (int i = 0; i < 10000; ++i) {
         uint32_t val = mmio_read32(REG_EERD);
         if (val & (1U << 4)) {
@@ -137,7 +137,7 @@ void print_u32(uint32_t val) {
         return;
     }
     while (val > 0 && idx < 15) {
-        buf[idx++] = static_cast<char>('0' + (val % 10);
+        buf[idx++] = static_cast<char>('0' + (val % 10));
         val /= 10;
     }
     while (idx > 0) BriansKernel::console_putchar(buf[--idx]);
@@ -148,7 +148,7 @@ void print_u32(uint32_t val) {
 namespace {
 
 inline uint16_t htons(uint16_t v) {
-    return static_cast<uint16_t>((v << 8) | (v >> 8);
+    return static_cast<uint16_t>((v << 8) | (v >> 8));
 }
 
 uint16_t internet_checksum(const void* data, size_t len) {
@@ -213,7 +213,7 @@ bool resolve_ip_mac(const uint8_t targetIp[4], uint8_t outMac[6]) {
     for (int i = 0; i < 4; ++i) pkt[28 + i] = g_localIp[i];
     for (int i = 0; i < 4; ++i) pkt[38 + i] = targetIp[i];
 
-    e1000_send_raw(pkt, sizeof(pkt);
+    e1000_send_raw(pkt, sizeof(pkt));
 
     uint8_t rx[1520];
     uint16_t rxLen = 0;
@@ -246,7 +246,7 @@ bool resolve_gateway_mac(uint8_t outMac[6]) {
     for (int i = 0; i < 4; ++i) pkt[28 + i] = g_localIp[i];
     for (int i = 0; i < 4; ++i) pkt[38 + i] = g_gatewayIp[i];
 
-    e1000_send_raw(pkt, sizeof(pkt);
+    e1000_send_raw(pkt, sizeof(pkt));
 
     uint8_t rx[1520];
     uint16_t rxLen = 0;
@@ -281,12 +281,12 @@ bool net_init() {
             pci_write32(0, slot, 0, 0x04, cmd | 0x06);
 
             uint32_t bar0 = pci_read32(0, slot, 0, 0x10) & ~0xFULL;
-            g_mmioBase = reinterpret_cast<volatile uint8_t*>(static_cast<uint64_t>(bar0);
+            g_mmioBase = reinterpret_cast<volatile uint8_t*>(static_cast<uint64_t>(bar0));
 
             // Mask NIC interrupts for clean polling and keep PHY link up (SLU | ASDE)
             mmio_write32(0x00D8, 0xFFFFFFFF); // REG_IMC: mask all interrupts
             (void)mmio_read32(REG_ICR);
-            mmio_write32(REG_CTRL, mmio_read32(REG_CTRL) | (1U << 6) | (1U << 5);
+            mmio_write32(REG_CTRL, mmio_read32(REG_CTRL) | (1U << 6) | (1U << 5));
 
             // Read MAC address from EEPROM
             uint16_t m0 = e1000_read_eeprom(0);
@@ -308,18 +308,18 @@ bool net_init() {
             mmio_write32(REG_RAH0, rah);
 
             // Allocate and zero RX/TX descriptor rings
-            g_rxDescs = static_cast<E1000RxDesc*>(pmm_alloc_page();
-            g_txDescs = static_cast<E1000TxDesc*>(pmm_alloc_page();
+            g_rxDescs = static_cast<E1000RxDesc*>(pmm_alloc_page());
+            g_txDescs = static_cast<E1000TxDesc*>(pmm_alloc_page());
             auto* rxRaw = reinterpret_cast<uint8_t*>(g_rxDescs);
             auto* txRaw = reinterpret_cast<uint8_t*>(g_txDescs);
             for (size_t z = 0; z < 4096; ++z) { rxRaw[z] = 0; txRaw[z] = 0; }
             for (size_t i = 0; i < NUM_RX_DESC; ++i) {
-                g_rxBufs[i] = static_cast<uint8_t*>(pmm_alloc_page();
+                g_rxBufs[i] = static_cast<uint8_t*>(pmm_alloc_page());
                 g_rxDescs[i].addr = reinterpret_cast<uint64_t>(g_rxBufs[i]);
                 g_rxDescs[i].status = 0;
             }
             for (size_t i = 0; i < NUM_TX_DESC; ++i) {
-                g_txBufs[i] = static_cast<uint8_t*>(pmm_alloc_page();
+                g_txBufs[i] = static_cast<uint8_t*>(pmm_alloc_page());
                 g_txDescs[i].addr = reinterpret_cast<uint64_t>(g_txBufs[i]);
                 g_txDescs[i].status = 1;
             }
@@ -328,22 +328,22 @@ bool net_init() {
             mmio_write32(REG_RCTL, 0);
             mmio_write32(REG_TCTL, 0);
 
-            mmio_write32(REG_RDBAL, static_cast<uint32_t>(reinterpret_cast<uint64_t>(g_rxDescs) & 0xFFFFFFFF);
+            mmio_write32(REG_RDBAL, static_cast<uint32_t>(reinterpret_cast<uint64_t>(g_rxDescs) & 0xFFFFFFFF));
             mmio_write32(REG_RDBAH, 0);
-            mmio_write32(REG_RDLEN, NUM_RX_DESC * sizeof(E1000RxDesc);
+            mmio_write32(REG_RDLEN, NUM_RX_DESC * sizeof(E1000RxDesc));
             mmio_write32(REG_RDH, 0);
-            mmio_write32(REG_RCTL, (1U << 1) | (1U << 3) | (1U << 4) | (1U << 15) | (1U << 26); // EN|UPE|MPE|BAM|SECRC
+            mmio_write32(REG_RCTL, (1U << 1) | (1U << 3) | (1U << 4) | (1U << 15) | (1U << 26)); // EN|UPE|MPE|BAM|SECRC
             mmio_write32(REG_RDT, NUM_RX_DESC - 1);
             g_rxCur = static_cast<uint16_t>(mmio_read32(REG_RDH) % NUM_RX_DESC);
 
-            mmio_write32(REG_TDBAL, static_cast<uint32_t>(reinterpret_cast<uint64_t>(g_txDescs) & 0xFFFFFFFF);
+            mmio_write32(REG_TDBAL, static_cast<uint32_t>(reinterpret_cast<uint64_t>(g_txDescs) & 0xFFFFFFFF));
             mmio_write32(REG_TDBAH, 0);
-            mmio_write32(REG_TDLEN, NUM_TX_DESC * sizeof(E1000TxDesc);
+            mmio_write32(REG_TDLEN, NUM_TX_DESC * sizeof(E1000TxDesc));
             mmio_write32(REG_TDH, 0);
             mmio_write32(REG_TDT, 0);
             g_txCur = static_cast<uint16_t>(mmio_read32(REG_TDH) % NUM_TX_DESC);
             mmio_write32(REG_TIPG, 0x0060200A);
-            mmio_write32(REG_TCTL, (1U << 1) | (1U << 3) | (0x10U << 4) | (0x40U << 12); // EN|PSP
+            mmio_write32(REG_TCTL, (1U << 1) | (1U << 3) | (0x10U << 4) | (0x40U << 12)); // EN|PSP
 
             g_nicReady = true;
             return true;
@@ -417,7 +417,7 @@ void net_ping_gateway() {
     pkt[36] = static_cast<uint8_t>(icmpCsum >> 8);
     pkt[37] = static_cast<uint8_t>(icmpCsum & 0xFF);
 
-    e1000_send_raw(pkt, sizeof(pkt);
+    e1000_send_raw(pkt, sizeof(pkt));
 
     uint8_t rx[1520];
     uint16_t rxLen = 0;
@@ -567,7 +567,7 @@ bool net_dhcp_discover() {
 
     console_print("[DHCP] Broadcasting DHCPDISCOVER (UDP 68 -> 67)...\n");
     build_udp_broadcast_dhcp(txPkt, 1, nullptr, nullptr);
-    e1000_send_raw(txPkt, sizeof(txPkt);
+    e1000_send_raw(txPkt, sizeof(txPkt));
 
     bool gotOffer = false;
     for (int attempt = 0; attempt < 1500000; ++attempt) {
@@ -580,15 +580,15 @@ bool net_dhcp_discover() {
 
     if (!gotOffer) {
         console_print("[DHCP] Timeout | STATUS=");
-        print_u32(mmio_read32(REG_STATUS);
+        print_u32(mmio_read32(REG_STATUS));
         console_print(" TDH=");
-        print_u32(mmio_read32(REG_TDH);
+        print_u32(mmio_read32(REG_TDH));
         console_print(" TDT=");
-        print_u32(mmio_read32(REG_TDT);
+        print_u32(mmio_read32(REG_TDT));
         console_print(" RDH=");
-        print_u32(mmio_read32(REG_RDH);
+        print_u32(mmio_read32(REG_RDH));
         console_print(" RDT=");
-        print_u32(mmio_read32(REG_RDT);
+        print_u32(mmio_read32(REG_RDT));
         console_putchar('\n');
         return false;
     }
@@ -600,7 +600,7 @@ bool net_dhcp_discover() {
     console_putchar('\n');
 
     build_udp_broadcast_dhcp(txPkt, 3, offeredIp, serverIp);
-    e1000_send_raw(txPkt, sizeof(txPkt);
+    e1000_send_raw(txPkt, sizeof(txPkt));
 
     for (int attempt = 0; attempt < 1500000; ++attempt) {
         if (e1000_poll_rx(rxPkt, &rxLen) &&
@@ -720,7 +720,7 @@ void net_ping_target(const char* targetIpStr) {
     uint16_t icmpCsum = internet_checksum(icmpPkt + 34, 16);
     icmpPkt[36] = static_cast<uint8_t>(icmpCsum >> 8);
     icmpPkt[37] = static_cast<uint8_t>(icmpCsum & 0xFF);
-    e1000_send_raw(icmpPkt, sizeof(icmpPkt);
+    e1000_send_raw(icmpPkt, sizeof(icmpPkt));
 
     // 2. If pinging 10.0.2.2 (QEMU SLIRP gateway), also send ARP probe which SLIRP always answers
     if (dstIp[0] == 10 && dstIp[1] == 0 && dstIp[2] == 2 && dstIp[3] == 2) {
@@ -769,7 +769,7 @@ void net_ping_target(const char* targetIpStr) {
         0, 1  // QCLASS = IN (1)
     };
     for (int i = 0; i < 17; ++i) udpPkt[54 + i] = qname[i];
-    e1000_send_raw(udpPkt, sizeof(udpPkt);
+    e1000_send_raw(udpPkt, sizeof(udpPkt));
 
     // 4. Send TCP SYN probe to port 80 (routers like 192.168.0.1 reply with SYN-ACK or RST via QEMU SLIRP)
     uint8_t tcpPkt[54] = {};
@@ -805,7 +805,7 @@ void net_ping_target(const char* targetIpStr) {
     uint16_t tcpCsum = internet_checksum(pseudo, 32);
     tcpPkt[50] = static_cast<uint8_t>(tcpCsum >> 8);
     tcpPkt[51] = static_cast<uint8_t>(tcpCsum & 0xFF);
-    e1000_send_raw(tcpPkt, sizeof(tcpPkt);
+    e1000_send_raw(tcpPkt, sizeof(tcpPkt));
 
     uint8_t rx[1520];
     uint16_t rxLen = 0;
@@ -818,7 +818,7 @@ void net_ping_target(const char* targetIpStr) {
                     print_ipv4(dstIp);
                     console_print(": bytes=32 TTL=");
                     print_u32(rx[22]);
-                    console_print(proto == 1 ? " (ICMP Echo Reply)\n" : (proto == 6 ? " (TCP/80 Host Reachable)\n" : " (UDP/DNS Reachable)\n");
+                    console_print(proto == 1 ? " (ICMP Echo Reply)\n" : (proto == 6 ? " (TCP/80 Host Reachable)\n" : " (UDP/DNS Reachable)\n"));
                     return;
                 }
             }
@@ -911,7 +911,7 @@ bool net_dns_lookup(const char* hostname, uint8_t outIp[4]) {
     }
 
     uint8_t qname[256];
-    size_t qnameLen = encode_dns_qname(hostname, qname, sizeof(qname);
+    size_t qnameLen = encode_dns_qname(hostname, qname, sizeof(qname));
     if (qnameLen == 0) {
         console_print("[DNS] Invalid hostname.\n");
         return false;
