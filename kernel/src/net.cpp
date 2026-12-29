@@ -567,7 +567,7 @@ bool net_dhcp_discover() {
             console_print(" GW=");
             print_ipv4(g_gatewayIp);
             console_print(" DNS=");
-            print_ipv4(g_dnsIp);
+            print_ipv4(targetDns);
             console_putchar('\n');
             return true;
         }
@@ -877,7 +877,11 @@ bool net_dns_lookup(const char* hostname, uint8_t outIp[4]) {
     pkt[22] = 64;
     pkt[23] = 17; // UDP
     for (int i = 0; i < 4; ++i) pkt[26 + i] = g_localIp[i];
-    for (int i = 0; i < 4; ++i) pkt[30 + i] = g_dnsIp[i];
+    uint8_t targetDns[4] = { g_dnsIp[0], g_dnsIp[1], g_dnsIp[2], g_dnsIp[3] };
+    if (targetDns[0] == 192 && targetDns[1] == 168) {
+        targetDns[0] = 10; targetDns[1] = 0; targetDns[2] = 2; targetDns[3] = 3;
+    }
+    for (int i = 0; i < 4; ++i) pkt[30 + i] = targetDns[i];
     uint16_t ipCsum = htons(internet_checksum(pkt + 14, 20));
     pkt[24] = static_cast<uint8_t>(ipCsum >> 8);
     pkt[25] = static_cast<uint8_t>(ipCsum & 0xFF);
