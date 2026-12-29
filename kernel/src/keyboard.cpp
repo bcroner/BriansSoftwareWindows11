@@ -136,13 +136,22 @@ void handle_echo_command(const char* args) {
 }
 
 void run_command_str(const char* cmd) {
-    if (str_eq(cmd, "help")) {
+    char clean[128];
+    size_t len = 0;
+    while (cmd[len] != '\0' && len < 127) {
+        clean[len] = cmd[len];
+        ++len;
+    }
+    while (len > 0 && clean[len - 1] == ' ') --len;
+    clean[len] = '\0';
+
+    if (str_eq(clean, "help")) {
         BriansKernel::console_print("Commands: help, ver, sysinfo, meminfo, ps, netinfo, dhcp, ping, dir, cd, mkdir, type, echo, run, fat32dir, fat32save, fat32read, fat32run, cls, reboot\n");
-    } else if (str_eq(cmd, "ver")) {
+    } else if (str_eq(clean, "ver")) {
         BriansKernel::console_print("BriansSoftwareWindows11 Pro [Version 0.1.0-AGPLv3]\n");
-    } else if (str_eq(cmd, "sysinfo")) {
+    } else if (str_eq(clean, "sysinfo")) {
         BriansKernel::console_print("x86_64 Long Mode | Isolated CR3 Ring-3 PE32+ | FAT32 | Intel E1000 NIC\n");
-    } else if (str_eq(cmd, "meminfo")) {
+    } else if (str_eq(clean, "meminfo")) {
         BriansKernel::MemoryStats st = BriansKernel::pmm_get_stats();
         BriansKernel::console_print("RAM Total: ");
         print_u64(st.totalBytes / (1024 * 1024));
@@ -151,40 +160,36 @@ void run_command_str(const char* cmd) {
         BriansKernel::console_print(" MiB | Heap: ");
         print_u64(st.heapAllocatedBytes);
         BriansKernel::console_print(" B\n");
-    } else if (str_eq(cmd, "ps")) {
+    } else if (str_eq(clean, "ps")) {
         BriansKernel::scheduler_print_tasks();
-    } else if (str_eq(cmd, "netinfo")) {
+    } else if (str_eq(clean, "netinfo")) {
         BriansKernel::net_print_info();
-    } else if (str_eq(cmd, "dhcp")) {
+    } else if (str_eq(clean, "dhcp")) {
         BriansKernel::net_dhcp_discover();
-    } else if (str_eq(cmd, "dhcp")) {
-        BriansKernel::net_dhcp_discover();
-    } else if (str_eq(cmd, "dhcp")) {
-        BriansKernel::net_dhcp_discover();
-    } else if (str_eq(cmd, "ping")) {
+    } else if (str_eq(clean, "ping")) {
         BriansKernel::net_ping_gateway();
-    } else if (str_eq(cmd, "fat32dir")) {
+    } else if (str_eq(clean, "fat32dir")) {
         BriansKernel::fat32_list_root();
-    } else if (str_starts_with(cmd, "fat32save ")) {
-        BriansKernel::VfsNode* f = BriansKernel::ramfs_find_child(BriansKernel::ramfs_cwd(), cmd + 10);
+    } else if (str_starts_with(clean, "fat32save ")) {
+        BriansKernel::VfsNode* f = BriansKernel::ramfs_find_child(BriansKernel::ramfs_cwd(), clean + 10);
         if (f && !f->isDirectory && f->data &&
             BriansKernel::fat32_write_file_83(f->name, f->data, static_cast<uint32_t>(f->size))) {
             BriansKernel::console_print("[FAT32] Saved file to persistent disk.img!\n");
         } else {
             BriansKernel::console_print("[FAT32] Write failed.\n");
         }
-    } else if (str_starts_with(cmd, "fat32read ")) {
+    } else if (str_starts_with(clean, "fat32read ")) {
         uint8_t buf[2052] = {};
         uint32_t sz = 0;
-        if (BriansKernel::fat32_read_file_83(cmd + 10, buf, 2048, &sz)) {
+        if (BriansKernel::fat32_read_file_83(clean + 10, buf, 2048, &sz)) {
             buf[sz] = '\0';
             BriansKernel::console_print(reinterpret_cast<const char*>(buf));
         } else {
             BriansKernel::console_print("[FAT32] File not found on disk.img.\n");
         }
-    } else if (str_starts_with(cmd, "fat32run ")) {
-        BriansKernel::fat32_exec_file_83(cmd + 9);
-    } else if (str_eq(cmd, "dir")) {
+    } else if (str_starts_with(clean, "fat32run ")) {
+        BriansKernel::fat32_exec_file_83(clean + 9);
+    } else if (str_eq(clean, "dir")) {
         BriansKernel::VfsNode* dir = BriansKernel::ramfs_cwd();
         BriansKernel::VfsNode* child = dir ? dir->firstChild : nullptr;
         while (child) {
@@ -198,40 +203,40 @@ void run_command_str(const char* cmd) {
             BriansKernel::console_putchar('\n');
             child = child->nextSibling;
         }
-    } else if (str_starts_with(cmd, "cd ")) {
-        if (BriansKernel::ramfs_cd(cmd + 3)) {
+    } else if (str_starts_with(clean, "cd ")) {
+        if (BriansKernel::ramfs_cd(clean + 3)) {
             BriansKernel::compositor_render_all();
         } else {
             BriansKernel::console_print("Path not found.\n");
         }
-    } else if (str_starts_with(cmd, "mkdir ")) {
-        if (BriansKernel::ramfs_mkdir(BriansKernel::ramfs_cwd(), cmd + 6)) {
+    } else if (str_starts_with(clean, "mkdir ")) {
+        if (BriansKernel::ramfs_mkdir(BriansKernel::ramfs_cwd(), clean + 6)) {
             BriansKernel::console_print("Directory created.\n");
             BriansKernel::compositor_render_all();
         }
-    } else if (str_starts_with(cmd, "type ")) {
-        BriansKernel::VfsNode* f = BriansKernel::ramfs_find_child(BriansKernel::ramfs_cwd(), cmd + 5);
+    } else if (str_starts_with(clean, "type ")) {
+        BriansKernel::VfsNode* f = BriansKernel::ramfs_find_child(BriansKernel::ramfs_cwd(), clean + 5);
         if (f && !f->isDirectory && f->data) {
             BriansKernel::console_print(reinterpret_cast<const char*>(f->data));
         } else {
             BriansKernel::console_print("File not found.\n");
         }
-    } else if (str_starts_with(cmd, "echo ")) {
-        handle_echo_command(cmd + 5);
-    } else if (str_starts_with(cmd, "run ")) {
-        BriansKernel::VfsNode* exe = BriansKernel::ramfs_find_child(BriansKernel::ramfs_cwd(), cmd + 4);
+    } else if (str_starts_with(clean, "echo ")) {
+        handle_echo_command(clean + 5);
+    } else if (str_starts_with(clean, "run ")) {
+        BriansKernel::VfsNode* exe = BriansKernel::ramfs_find_child(BriansKernel::ramfs_cwd(), clean + 4);
         if (exe && !exe->isDirectory && exe->data) {
             BriansKernel::pe_execute_buffer(exe->data, exe->size);
         } else {
             BriansKernel::console_print("Executable not found.\n");
         }
-    } else if (str_eq(cmd, "cls")) {
+    } else if (str_eq(clean, "cls")) {
         BriansKernel::console_clear();
-    } else if (str_eq(cmd, "reboot")) {
+    } else if (str_eq(clean, "reboot")) {
         outb(0x64, 0xFE);
     } else {
         BriansKernel::console_print("Unknown command: '");
-        BriansKernel::console_print(cmd);
+        BriansKernel::console_print(clean);
         BriansKernel::console_print("'.\n");
     }
 }
@@ -374,7 +379,7 @@ void keyboard_init(const FramebufferInfo& fb) {
     console_print("(c) 2026 Brian Croner / Brians Software (GNU AGPL-3.0-or-later)\n\n");
     console_print("[OK] Isolated CR3 Ring-3 PE32+ & Multi-Cluster FAT32 ('fat32run')\n");
     if (net_is_ready()) {
-        console_print("[OK] Intel E1000 NIC Online (Type 'netinfo' or 'ping')\n");
+        console_print("[OK] Intel E1000 NIC Online (Type 'netinfo', 'dhcp', or 'ping')\n");
     }
     console_print("[OK] Multi-Window Compositor Active\n\n");
     print_prompt();
