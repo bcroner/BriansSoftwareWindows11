@@ -10,7 +10,7 @@ namespace BriansKernel {
 void compositor_init(const FramebufferInfo& fb);
 void compositor_render_all();
 void compositor_on_mouse_down(uint32_t x, uint32_t y);
-void compositor_on_mouse_move(uint32_t x, uint32_t y);
+void compositor_on_mouse_move(uint32_t x, uint32_t y, bool leftDown);
 void compositor_on_mouse_up();
 
 bool compositor_is_terminal_visible();
