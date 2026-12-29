@@ -873,10 +873,14 @@ bool net_dns_lookup(const char* hostname, uint8_t outIp[4]) {
     uint16_t drainLen = 0;
     while (e1000_poll_rx(drain, &drainLen)) {}
 
+    uint8_t targetDns[4] = { g_dnsIp[0], g_dnsIp[1], g_dnsIp[2], g_dnsIp[3] };
+    if (targetDns[0] == 192 && targetDns[1] == 168) {
+        targetDns[0] = 10; targetDns[1] = 0; targetDns[2] = 2; targetDns[3] = 3;
+    }
 
     uint8_t dnsMac[6];
     if (!resolve_ip_mac(targetDns, dnsMac)) {
-        console_print("[DNS] ARP resolution failed for DNS server.\n");
+        console_print("[DNS] ARP resolution failed for 10.0.2.3.\n");
         return false;
     }
 
@@ -904,10 +908,6 @@ bool net_dns_lookup(const char* hostname, uint8_t outIp[4]) {
     pkt[22] = 64;
     pkt[23] = 17; // UDP
     for (int i = 0; i < 4; ++i) pkt[26 + i] = g_localIp[i];
-    uint8_t targetDns[4] = { g_dnsIp[0], g_dnsIp[1], g_dnsIp[2], g_dnsIp[3] };
-    if (targetDns[0] == 192 && targetDns[1] == 168) {
-        targetDns[0] = 10; targetDns[1] = 0; targetDns[2] = 2; targetDns[3] = 3;
-    }
     for (int i = 0; i < 4; ++i) pkt[30 + i] = targetDns[i];
     uint16_t ipCsum = htons(internet_checksum(pkt + 14, 20));
     pkt[24] = static_cast<uint8_t>(ipCsum >> 8);
@@ -917,6 +917,7 @@ bool net_dns_lookup(const char* hostname, uint8_t outIp[4]) {
     pkt[36] = 0x00; pkt[37] = 53;   // Dst Port 53
     pkt[38] = static_cast<uint8_t>(udpLen >> 8);
     pkt[39] = static_cast<uint8_t>(udpLen & 0xFF);
+    pkt[40] = 0x00; pkt[41] = 0x00; // RFC 768 optional IPv4 UDP checksum
 
     uint8_t* dns = pkt + 42;
     dns[0] = 0x20; dns[1] = 0x26; // TxID = 0x2026
@@ -928,9 +929,6 @@ bool net_dns_lookup(const char* hostname, uint8_t outIp[4]) {
     dns[qTail + 0] = 0x00; dns[qTail + 1] = 0x01; // QTYPE = A
     dns[qTail + 2] = 0x00; dns[qTail + 3] = 0x01; // QCLASS = IN
 
-    pkt[40] = 0x00;
-    pkt[41] = 0x00;
-
     console_print("Server:  ");
     print_ipv4(targetDns);
     console_print("\nQuery :  ");
@@ -940,7 +938,6 @@ bool net_dns_lookup(const char* hostname, uint8_t outIp[4]) {
     uint8_t rx[1520];
     uint16_t rxLen = 0;
 
-    // Send up to 3 attempts, waiting ~100 PIT timer interrupts (1 second) per attempt
     for (int retry = 0; retry < 3; ++retry) {
         e1000_send_raw(pkt, totLen);
         for (int waitSpin = 0; waitSpin < 8000000; ++waitSpin) {
