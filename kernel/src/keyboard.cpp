@@ -10,6 +10,7 @@
 #include "usermode.hpp"
 #include "ata.hpp"
 #include "fat32.hpp"
+#include "net.hpp"
 #include "compositor.hpp"
 #include <stddef.h>
 
@@ -136,11 +137,11 @@ void handle_echo_command(const char* args) {
 
 void run_command_str(const char* cmd) {
     if (str_eq(cmd, "help")) {
-        BriansKernel::console_print("Commands: help, ver, sysinfo, meminfo, ps, dir, cd, mkdir, type, echo, run, ring3test, fat32dir, fat32save, fat32read, cls, reboot\n");
+        BriansKernel::console_print("Commands: help, ver, sysinfo, meminfo, ps, netinfo, ping, dir, cd, mkdir, type, echo, run, fat32dir, fat32save, fat32read, fat32run, cls, reboot\n");
     } else if (str_eq(cmd, "ver")) {
         BriansKernel::console_print("BriansSoftwareWindows11 Pro [Version 0.1.0-AGPLv3]\n");
     } else if (str_eq(cmd, "sysinfo")) {
-        BriansKernel::console_print("Arch: x86_64 Long Mode | Ring-3 PE32+ | FAT32 ATA | Multi-Window Compositor\n");
+        BriansKernel::console_print("x86_64 Long Mode | Isolated CR3 Ring-3 PE32+ | FAT32 | Intel E1000 NIC\n");
     } else if (str_eq(cmd, "meminfo")) {
         BriansKernel::MemoryStats st = BriansKernel::pmm_get_stats();
         BriansKernel::console_print("RAM Total: ");
@@ -152,27 +153,31 @@ void run_command_str(const char* cmd) {
         BriansKernel::console_print(" B\n");
     } else if (str_eq(cmd, "ps")) {
         BriansKernel::scheduler_print_tasks();
-    } else if (str_eq(cmd, "ring3test")) {
-        BriansKernel::usermode_run_ring3_demo();
+    } else if (str_eq(cmd, "netinfo")) {
+        BriansKernel::net_print_info();
+    } else if (str_eq(cmd, "ping")) {
+        BriansKernel::net_ping_gateway();
     } else if (str_eq(cmd, "fat32dir")) {
         BriansKernel::fat32_list_root();
     } else if (str_starts_with(cmd, "fat32save ")) {
         BriansKernel::VfsNode* f = BriansKernel::ramfs_find_child(BriansKernel::ramfs_cwd(), cmd + 10);
         if (f && !f->isDirectory && f->data &&
             BriansKernel::fat32_write_file_83(f->name, f->data, static_cast<uint32_t>(f->size))) {
-            BriansKernel::console_print("[FAT32] Wrote 8.3 file to disk.img!\n");
+            BriansKernel::console_print("[FAT32] Saved file to persistent disk.img!\n");
         } else {
-            BriansKernel::console_print("[FAT32] Write failed (ensure <= 512B and 8.3 name).\n");
+            BriansKernel::console_print("[FAT32] Write failed.\n");
         }
     } else if (str_starts_with(cmd, "fat32read ")) {
-        uint8_t buf[516] = {};
+        uint8_t buf[2052] = {};
         uint32_t sz = 0;
-        if (BriansKernel::fat32_read_file_83(cmd + 10, buf, 512, &sz)) {
+        if (BriansKernel::fat32_read_file_83(cmd + 10, buf, 2048, &sz)) {
             buf[sz] = '\0';
             BriansKernel::console_print(reinterpret_cast<const char*>(buf));
         } else {
             BriansKernel::console_print("[FAT32] File not found on disk.img.\n");
         }
+    } else if (str_starts_with(cmd, "fat32run ")) {
+        BriansKernel::fat32_exec_file_83(cmd + 9);
     } else if (str_eq(cmd, "dir")) {
         BriansKernel::VfsNode* dir = BriansKernel::ramfs_cwd();
         BriansKernel::VfsNode* child = dir ? dir->firstChild : nullptr;
@@ -361,9 +366,11 @@ void keyboard_init(const FramebufferInfo& fb) {
     console_clear();
     console_print("BriansSoftwareWindows11 Pro [Kernel v0.1.0 - x86_64 Long Mode]\n");
     console_print("(c) 2026 Brian Croner / Brians Software (GNU AGPL-3.0-or-later)\n\n");
-    console_print("[OK] Ring-3 User Space PE32+ Loader ('run hello.exe')\n");
-    console_print("[OK] True FAT32 Filesystem Mounted on Primary ATA Disk ('fat32dir')\n");
-    console_print("[OK] Multi-Window Compositor Active (Drag title bars or click Explorer)\n\n");
+    console_print("[OK] Isolated CR3 Ring-3 PE32+ & Multi-Cluster FAT32 ('fat32run')\n");
+    if (net_is_ready()) {
+        console_print("[OK] Intel E1000 NIC Online (Type 'netinfo' or 'ping')\n");
+    }
+    console_print("[OK] Multi-Window Compositor Active\n\n");
     print_prompt();
 }
 

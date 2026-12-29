@@ -39,6 +39,7 @@ CPP_SRCS=(
     kernel/src/usermode.cpp
     kernel/src/ata.cpp
     kernel/src/fat32.cpp
+    kernel/src/net.cpp
     kernel/src/compositor.cpp
     kernel/src/framebuffer.cpp
     kernel/src/font8x16.cpp
@@ -106,6 +107,7 @@ echo "[3/3] Booting ${ISO_FILE} + ${DISK_IMG} in QEMU..."
 qemu-system-x86_64 \
     -cdrom "${ISO_FILE}" \
     -drive file="${DISK_IMG}",format=raw,index=0,media=disk \
+    -netdev user,id=net0 -device e1000,netdev=net0 \
     -m 512M \
     -serial stdio \
     -no-reboot

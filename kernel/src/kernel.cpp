@@ -13,6 +13,7 @@
 #include "usermode.hpp"
 #include "ata.hpp"
 #include "fat32.hpp"
+#include "net.hpp"
 #include "compositor.hpp"
 #include "framebuffer.hpp"
 #include <stdint.h>
@@ -71,6 +72,7 @@ extern "C" void kmain(uint32_t multiboot_magic, uint64_t multiboot_info_addr) {
     BriansKernel::ramfs_init();
     BriansKernel::pe_install_sample_exe();
     BriansKernel::scheduler_init();
+    if (BriansKernel::net_init()) { serial_print("[NET]  Intel E1000 NIC initialized.\n"); }
 
     if (BriansKernel::ata_init() && BriansKernel::fat32_mount_or_format()) {
         serial_print("[DISK] FAT32 Volume mounted on Primary ATA Master.\n");
