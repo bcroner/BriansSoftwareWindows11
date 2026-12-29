@@ -81,6 +81,14 @@ def inject_file(disk_path: str, host_file: str, fat_name: str):
             first = root[off]
             if first != 0x00 and first != 0xE5 and root[off:off + 11] == target83:
                 slot = i
+                # Free existing cluster chain before rewriting
+                hi = struct.unpack_from("<H", root, off + 20)[0]
+                lo = struct.unpack_from("<H", root, off + 26)[0]
+                old_c = (hi << 16) | lo
+                while 3 <= old_c < 128:
+                    nxt = struct.unpack_from("<I", fat, old_c * 4)[0] & 0x0FFFFFFF
+                    struct.pack_into("<I", fat, old_c * 4, 0)
+                    old_c = nxt
                 break
             if slot < 0 and (first == 0x00 or first == 0xE5):
                 slot = i
