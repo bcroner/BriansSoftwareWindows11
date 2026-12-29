@@ -575,7 +575,17 @@ bool net_dhcp_discover() {
     }
 
     if (!gotOffer) {
-        console_print("[DHCP] Timed out waiting for DHCPOFFER.\n");
+        console_print("[DHCP] Timeout | STATUS=");
+        print_u32(mmio_read32(REG_STATUS));
+        console_print(" TDH=");
+        print_u32(mmio_read32(REG_TDH));
+        console_print(" TDT=");
+        print_u32(mmio_read32(REG_TDT));
+        console_print(" RDH=");
+        print_u32(mmio_read32(REG_RDH));
+        console_print(" RDT=");
+        print_u32(mmio_read32(REG_RDT));
+        console_putchar('\n');
         return false;
     }
 
