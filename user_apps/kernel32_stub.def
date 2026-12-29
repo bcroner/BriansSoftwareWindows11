@@ -3,3 +3,7 @@ EXPORTS
     WriteConsoleText
     ExitProcess
     GetSystemTicks
+    ReadFat32File
+    WriteFat32File
+    DnsLookupHost
+    HttpGetHost

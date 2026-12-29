@@ -4,6 +4,8 @@
 #include "usermode.hpp"
 #include "pmm.hpp"
 #include "keyboard.hpp"
+#include "fat32.hpp"
+#include "net.hpp"
 
 namespace {
 
@@ -80,16 +82,48 @@ void enter_ring3_trampoline(uint64_t user_rip, uint64_t user_rsp);
 
 volatile uint64_t g_kernel_tick_counter = 0;
 
-uint64_t syscall_dispatch_c(uint64_t syscallNum, uint64_t arg1) {
-    if (syscallNum == 1) { // SYS_WRITE_CONSOLE
+uint64_t syscall_dispatch_c(uint64_t syscallNum, uint64_t arg1, uint64_t arg2, uint64_t arg3) {
+    if (syscallNum == 1) { // SYS_WRITE_CONSOLE(const char* msg)
         const char* msg = reinterpret_cast<const char*>(arg1);
-        if (msg) {
-            BriansKernel::console_print(msg);
-        }
+        if (msg) BriansKernel::console_print(msg);
         return 1;
     }
-    if (syscallNum == 2) { // SYS_GET_TICKS
+    if (syscallNum == 2) { // SYS_GET_TICKS()
         return g_kernel_tick_counter;
+    }
+    if (syscallNum == 3) { // SYS_FAT32_READ(const char* name83, uint8_t* buf, uint32_t maxLen)
+        const char* name = reinterpret_cast<const char*>(arg1);
+        auto* buf = reinterpret_cast<uint8_t*>(arg2);
+        uint32_t maxLen = static_cast<uint32_t>(arg3);
+        uint32_t outSz = 0;
+        if (name && buf && BriansKernel::fat32_read_file_83(name, buf, maxLen, &outSz)) {
+            return outSz;
+        }
+        return 0;
+    }
+    if (syscallNum == 4) { // SYS_FAT32_WRITE(const char* name83, const uint8_t* buf, uint32_t len)
+        const char* name = reinterpret_cast<const char*>(arg1);
+        const auto* buf = reinterpret_cast<const uint8_t*>(arg2);
+        uint32_t len = static_cast<uint32_t>(arg3);
+        if (name && buf && BriansKernel::fat32_write_file_83(name, buf, len)) {
+            return 1;
+        }
+        return 0;
+    }
+    if (syscallNum == 5) { // SYS_DNS_LOOKUP(const char* host, uint8_t outIp[4])
+        const char* host = reinterpret_cast<const char*>(arg1);
+        auto* outIp = reinterpret_cast<uint8_t*>(arg2);
+        if (host && outIp && BriansKernel::net_dns_lookup(host, outIp)) {
+            return 1;
+        }
+        return 0;
+    }
+    if (syscallNum == 6) { // SYS_HTTP_GET(const char* host)
+        const char* host = reinterpret_cast<const char*>(arg1);
+        if (host && BriansKernel::net_http_get(host)) {
+            return 1;
+        }
+        return 0;
     }
     return 0; // SYS_EXIT
 }

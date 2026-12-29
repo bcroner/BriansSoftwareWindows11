@@ -124,8 +124,56 @@ uint64_t build_ring3_thunk(uint8_t* physThunkPage, uint64_t virtThunkBase, size_
         return virtEntry;
     }
     if (str_eq(funcName, "GetSystemTicks")) {
-        // mov eax, 2; syscall; ret
         uint8_t code[] = { 0xB8, 0x02, 0x00, 0x00, 0x00, 0x0F, 0x05, 0xC3 };
+        mem_copy(physThunkPage + offset, code, sizeof(code));
+        offset += 16;
+        return virtEntry;
+    }
+    if (str_eq(funcName, "ReadFat32File")) {
+        // Win64 (RCX, RDX, R8) -> SysV (RDI, RSI, RDX); EAX = 3; syscall; ret
+        uint8_t code[] = {
+            0x48, 0x89, 0xCF,       // mov rdi, rcx
+            0x48, 0x89, 0xD6,       // mov rsi, rdx
+            0x4C, 0x89, 0xC2,       // mov rdx, r8
+            0xB8, 0x03, 0x00, 0x00, 0x00,
+            0x0F, 0x05, 0xC3
+        };
+        mem_copy(physThunkPage + offset, code, sizeof(code));
+        offset += 32;
+        return virtEntry;
+    }
+    if (str_eq(funcName, "WriteFat32File")) {
+        // Win64 (RCX, RDX, R8) -> SysV (RDI, RSI, RDX); EAX = 4; syscall; ret
+        uint8_t code[] = {
+            0x48, 0x89, 0xCF,
+            0x48, 0x89, 0xD6,
+            0x4C, 0x89, 0xC2,
+            0xB8, 0x04, 0x00, 0x00, 0x00,
+            0x0F, 0x05, 0xC3
+        };
+        mem_copy(physThunkPage + offset, code, sizeof(code));
+        offset += 32;
+        return virtEntry;
+    }
+    if (str_eq(funcName, "DnsLookupHost")) {
+        // Win64 (RCX, RDX) -> SysV (RDI, RSI); EAX = 5; syscall; ret
+        uint8_t code[] = {
+            0x48, 0x89, 0xCF,
+            0x48, 0x89, 0xD6,
+            0xB8, 0x05, 0x00, 0x00, 0x00,
+            0x0F, 0x05, 0xC3
+        };
+        mem_copy(physThunkPage + offset, code, sizeof(code));
+        offset += 16;
+        return virtEntry;
+    }
+    if (str_eq(funcName, "HttpGetHost")) {
+        // Win64 (RCX) -> SysV (RDI); EAX = 6; syscall; ret
+        uint8_t code[] = {
+            0x48, 0x89, 0xCF,
+            0xB8, 0x06, 0x00, 0x00, 0x00,
+            0x0F, 0x05, 0xC3
+        };
         mem_copy(physThunkPage + offset, code, sizeof(code));
         offset += 16;
         return virtEntry;
