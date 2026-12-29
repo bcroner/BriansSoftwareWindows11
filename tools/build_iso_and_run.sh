@@ -107,8 +107,29 @@ fi
 
 QEMU_FW_ARGS=()
 OVMF_LOCAL="build/edk2-x86_64-code.fd"
+QEMU_BIN="$(command -v qemu-system-x86_64 || true)"
+QEMU_SHARE=""
+if [[ -n "${QEMU_BIN}" ]]; then
+    QEMU_REAL="$(python3 -c "import os,sys; print(os.path.realpath(sys.argv[1]))" "${QEMU_BIN}")"
+    QEMU_SHARE="$(dirname "${QEMU_REAL}")/../share/qemu"
+fi
+
+if [[ ! -f "${OVMF_LOCAL}" ]]; then
+    for cand in \
+        "${QEMU_SHARE}/edk2-x86_64-code.fd" \
+        "/opt/homebrew/share/qemu/edk2-x86_64-code.fd" \
+        "/usr/local/share/qemu/edk2-x86_64-code.fd" \
+        "/usr/share/OVMF/OVMF_CODE.fd"; do
+        if [[ -f "${cand}" ]]; then
+            cp "${cand}" "${OVMF_LOCAL}"
+            break
+        fi
+    done
+fi
+
 if [[ ! -f "${OVMF_LOCAL}" ]]; then
     for bz in \
+        "${QEMU_SHARE}/edk2-x86_64-code.fd.bz2" \
         "/opt/homebrew/share/qemu/edk2-x86_64-code.fd.bz2" \
         "/usr/local/share/qemu/edk2-x86_64-code.fd.bz2"; do
         if [[ -f "${bz}" ]]; then
@@ -120,13 +141,11 @@ fi
 
 if [[ -f "${OVMF_LOCAL}" ]]; then
     QEMU_FW_ARGS=(-drive "if=pflash,format=raw,readonly=on,file=${OVMF_LOCAL}")
-elif [[ -f "/usr/share/OVMF/OVMF_CODE.fd" ]]; then
-    QEMU_FW_ARGS=(-drive "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE.fd")
 fi
 
 echo "[3/3] Booting ${ISO_FILE} + ${DISK_IMG} in QEMU..."
 qemu-system-x86_64 \
-    "${QEMU_FW_ARGS[@]}" \
+    ${QEMU_FW_ARGS[@]+"${QEMU_FW_ARGS[@]}"} \
     -cdrom "${ISO_FILE}" \
     -drive file="${DISK_IMG}",format=raw,index=0,media=disk \
     -netdev user,id=net0 -device e1000,netdev=net0 \
