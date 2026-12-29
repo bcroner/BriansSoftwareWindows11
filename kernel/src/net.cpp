@@ -559,7 +559,7 @@ bool net_dhcp_discover() {
     e1000_send_raw(txPkt, sizeof(txPkt));
 
     bool gotOffer = false;
-    for (int attempt = 0; attempt < 8000000; ++attempt) {
+    for (int attempt = 0; attempt < 1500000; ++attempt) {
         if (e1000_poll_rx(rxPkt, &rxLen) &&
             parse_dhcp_reply(rxPkt, rxLen, 2, offeredIp, serverIp, mask, gw, dns)) {
             gotOffer = true;
@@ -581,7 +581,7 @@ bool net_dhcp_discover() {
     build_udp_broadcast_dhcp(txPkt, 3, offeredIp, serverIp);
     e1000_send_raw(txPkt, sizeof(txPkt));
 
-    for (int attempt = 0; attempt < 8000000; ++attempt) {
+    for (int attempt = 0; attempt < 1500000; ++attempt) {
         if (e1000_poll_rx(rxPkt, &rxLen) &&
             parse_dhcp_reply(rxPkt, rxLen, 5, offeredIp, serverIp, mask, gw, dns)) {
             for (int i = 0; i < 4; ++i) {
@@ -788,7 +788,7 @@ void net_ping_target(const char* targetIpStr) {
 
     uint8_t rx[1520];
     uint16_t rxLen = 0;
-    for (int attempt = 0; attempt < 8000000; ++attempt) {
+    for (int attempt = 0; attempt < 1500000; ++attempt) {
         if (e1000_poll_rx(rx, &rxLen) && rxLen >= 42) {
             if (rx[12] == 0x08 && rx[13] == 0x00) {
                 uint8_t proto = rx[23];
@@ -866,9 +866,7 @@ bool net_dns_lookup(const char* hostname, uint8_t outIp[4]) {
     }
 
     if (!g_dhcpLeased) {
-        g_localIp[0] = 10; g_localIp[1] = 0; g_localIp[2] = 2; g_localIp[3] = 15;
-        g_gatewayIp[0] = 10; g_gatewayIp[1] = 0; g_gatewayIp[2] = 2; g_gatewayIp[3] = 2;
-        g_dnsIp[0] = 10; g_dnsIp[1] = 0; g_dnsIp[2] = 2; g_dnsIp[3] = 3;
+        net_dhcp_discover();
     }
 
     uint8_t drain[1520];
@@ -910,6 +908,7 @@ bool net_dns_lookup(const char* hostname, uint8_t outIp[4]) {
     pkt[12] = 0x08; pkt[13] = 0x00;
 
     pkt[14] = 0x45;
+    pkt[18] = 0x12; pkt[19] = 0x34;
     pkt[16] = static_cast<uint8_t>(ipLen >> 8);
     pkt[17] = static_cast<uint8_t>(ipLen & 0xFF);
     pkt[22] = 64;
@@ -947,7 +946,7 @@ bool net_dns_lookup(const char* hostname, uint8_t outIp[4]) {
 
     for (int retry = 0; retry < 3; ++retry) {
         e1000_send_raw(pkt, totLen);
-        for (int waitSpin = 0; waitSpin < 8000000; ++waitSpin) {
+        for (int waitSpin = 0; waitSpin < 2000000; ++waitSpin) {
             asm volatile("pause");
             while (e1000_poll_rx(rx, &rxLen)) {
                 if (rxLen < 54 || rx[12] != 0x08 || rx[13] != 0x00 || rx[23] != 17) continue;
