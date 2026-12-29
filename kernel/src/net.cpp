@@ -893,18 +893,8 @@ bool net_dns_lookup(const char* hostname, uint8_t outIp[4]) {
     dns[qTail + 0] = 0x00; dns[qTail + 1] = 0x01; // QTYPE = A
     dns[qTail + 2] = 0x00; dns[qTail + 3] = 0x01; // QCLASS = IN
 
-    // Compute valid RFC 768 UDP checksum over pseudo-header + UDP segment
-    uint8_t pseudo[524] = {};
-    for (int i = 0; i < 4; ++i) pseudo[i] = g_localIp[i];
-    for (int i = 0; i < 4; ++i) pseudo[4 + i] = g_dnsIp[i];
-    pseudo[9] = 17;
-    pseudo[10] = static_cast<uint8_t>(udpLen >> 8);
-    pseudo[11] = static_cast<uint8_t>(udpLen & 0xFF);
-    for (size_t i = 0; i < udpLen; ++i) pseudo[12 + i] = pkt[34 + i];
-    uint16_t udpCsum = htons(internet_checksum(pseudo, 12 + udpLen));
-    if (udpCsum == 0) udpCsum = 0xFFFF;
-    pkt[40] = static_cast<uint8_t>(udpCsum >> 8);
-    pkt[41] = static_cast<uint8_t>(udpCsum & 0xFF);
+    pkt[40] = 0x00;
+    pkt[41] = 0x00;
 
     console_print("Server:  ");
     print_ipv4(g_dnsIp);
@@ -918,7 +908,7 @@ bool net_dns_lookup(const char* hostname, uint8_t outIp[4]) {
     // Send up to 3 attempts, waiting ~100 PIT timer interrupts (1 second) per attempt
     for (int retry = 0; retry < 3; ++retry) {
         e1000_send_raw(pkt, totLen);
-        for (int waitSpin = 0; waitSpin < 500000; ++waitSpin) {
+        for (int waitSpin = 0; waitSpin < 80000000; ++waitSpin) {
             asm volatile("pause");
             while (e1000_poll_rx(rx, &rxLen)) {
                 if (rxLen < 54 || rx[12] != 0x08 || rx[13] != 0x00 || rx[23] != 17) continue;
