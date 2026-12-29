@@ -157,6 +157,8 @@ void run_command_str(const char* cmd) {
         BriansKernel::net_print_info();
     } else if (str_eq(cmd, "dhcp")) {
         BriansKernel::net_dhcp_discover();
+    } else if (str_eq(cmd, "dhcp")) {
+        BriansKernel::net_dhcp_discover();
     } else if (str_eq(cmd, "ping")) {
         BriansKernel::net_ping_gateway();
     } else if (str_eq(cmd, "fat32dir")) {
