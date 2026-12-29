@@ -459,6 +459,7 @@ bool pe_execute_buffer(const uint8_t* imageData, size_t imageSize) {
     console_putchar('\n');
 
     uint64_t savedKernelCr3 = vmm_get_kernel_cr3();
+    scheduler_set_current_cr3(procSpace->pml4Phys);
     vmm_switch_cr3(procSpace->pml4Phys);
 
     usermode_exec_entry(imageBase + opt->AddressOfEntryPoint, virtStackBase + 4088);

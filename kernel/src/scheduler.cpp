@@ -259,6 +259,10 @@ uint64_t scheduler_get_preempt_count() {
     return g_preemptCount;
 }
 
+void scheduler_set_current_cr3(uint64_t cr3Phys) {
+    g_tasks[g_currentIdx].cr3Phys = cr3Phys;
+}
+
 void scheduler_print_tasks() {
     console_print("Preemptive Ring-0/Ring-3 Scheduler (CR3 + IRQ0) | Switches: ");
     print_u64(g_preemptCount);

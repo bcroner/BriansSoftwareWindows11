@@ -17,6 +17,7 @@ void scheduler_yield();
 void scheduler_on_timer_tick();
 void scheduler_print_tasks();
 uint64_t scheduler_get_preempt_count();
+void scheduler_set_current_cr3(uint64_t cr3Phys);
 
 } // namespace BriansKernel
 
