@@ -217,6 +217,42 @@ bool resolve_gateway_mac(uint8_t outMac[6]) {
 
     e1000_send_raw(pkt, sizeof(pkt));
 
+    // 4. Send TCP SYN probe to port 80 (routers like 192.168.0.1 reply with SYN-ACK or RST via QEMU SLIRP)
+    uint8_t tcpPkt[54] = {};
+    for (int i = 0; i < 6; ++i) tcpPkt[i] = gwMac[i];
+    for (int i = 0; i < 6; ++i) tcpPkt[6 + i] = g_mac[i];
+    tcpPkt[12] = 0x08; tcpPkt[13] = 0x00;
+    tcpPkt[14] = 0x45;
+    uint16_t tIpLen = htons(40);
+    tcpPkt[16] = static_cast<uint8_t>(tIpLen >> 8);
+    tcpPkt[17] = static_cast<uint8_t>(tIpLen & 0xFF);
+    tcpPkt[22] = 64;
+    tcpPkt[23] = 6; // TCP
+    for (int i = 0; i < 4; ++i) tcpPkt[26 + i] = g_localIp[i];
+    for (int i = 0; i < 4; ++i) tcpPkt[30 + i] = dstIp[i];
+    uint16_t tIpCsum = htons(internet_checksum(tcpPkt + 14, 20));
+    tcpPkt[24] = static_cast<uint8_t>(tIpCsum >> 8);
+    tcpPkt[25] = static_cast<uint8_t>(tIpCsum & 0xFF);
+
+    tcpPkt[34] = 0xC1; tcpPkt[35] = 0x02; // Src Port 49410
+    tcpPkt[36] = 0x00; tcpPkt[37] = 80;   // Dst Port 80 (HTTP)
+    tcpPkt[41] = 1;                       // Seq = 1
+    tcpPkt[46] = 0x50;                    // Data offset = 5 (20 bytes)
+    tcpPkt[47] = 0x02;                    // SYN flag
+    tcpPkt[48] = 0xFF; tcpPkt[49] = 0xFF; // Window 65535
+
+    // TCP pseudo-header + header checksum (32 bytes)
+    uint8_t pseudo[32] = {};
+    for (int i = 0; i < 4; ++i) pseudo[i] = g_localIp[i];
+    for (int i = 0; i < 4; ++i) pseudo[4 + i] = dstIp[i];
+    pseudo[9] = 6;
+    pseudo[11] = 20;
+    for (int i = 0; i < 20; ++i) pseudo[12 + i] = tcpPkt[34 + i];
+    uint16_t tcpCsum = htons(internet_checksum(pseudo, 32));
+    tcpPkt[50] = static_cast<uint8_t>(tcpCsum >> 8);
+    tcpPkt[51] = static_cast<uint8_t>(tcpCsum & 0xFF);
+    e1000_send_raw(tcpPkt, sizeof(tcpPkt));
+
     uint8_t rx[1520];
     uint16_t rxLen = 0;
     for (int attempt = 0; attempt < 200000; ++attempt) {
@@ -725,12 +761,12 @@ void net_ping_target(const char* targetIpStr) {
         if (e1000_poll_rx(rx, &rxLen) && rxLen >= 42) {
             if (rx[12] == 0x08 && rx[13] == 0x00) {
                 uint8_t proto = rx[23];
-                if ((proto == 1 && rx[34] == 0) || proto == 17) {
+                if ((proto == 1 && rx[34] == 0) || proto == 17 || proto == 6) {
                     console_print("Reply from ");
                     print_ipv4(dstIp);
                     console_print(": bytes=32 TTL=");
                     print_u32(rx[22]);
-                    console_print(proto == 1 ? " (ICMP Echo Reply)\n" : " (UDP/DNS Reachable)\n");
+                    console_print(proto == 1 ? " (ICMP Echo Reply)\n" : (proto == 6 ? " (TCP/80 Host Reachable)\n" : " (UDP/DNS Reachable)\n"));
                     return;
                 }
             }
