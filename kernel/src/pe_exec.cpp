@@ -402,7 +402,7 @@ bool pe_execute_buffer(const uint8_t* imageData, size_t imageSize) {
     uint64_t savedKernelCr3 = vmm_get_kernel_cr3();
     vmm_switch_cr3(procSpace->pml4Phys);
 
-    usermode_exec_entry(imageBase + opt->AddressOfEntryPoint, virtStackBase + 4096);
+    usermode_exec_entry(imageBase + opt->AddressOfEntryPoint, virtStackBase + 4088);
 
     vmm_switch_cr3(savedKernelCr3);
 
