@@ -283,8 +283,14 @@ bool net_init() {
             uint32_t bar0 = pci_read32(0, slot, 0, 0x10) & ~0xFULL;
             g_mmioBase = reinterpret_cast<volatile uint8_t*>(static_cast<uint64_t>(bar0));
 
+            // Reset Intel E1000 controller to clear any UEFI PXE/SNP ring state (CTRL.RST = bit 26)
+            mmio_write32(REG_CTRL, mmio_read32(REG_CTRL) | (1U << 26));
+            for (volatile int d = 0; d < 100000; ++d) { asm volatile("pause"); }
+            mmio_write32(REG_IMS, 0);
+            (void)mmio_read32(REG_ICR);
+
             // Set Link Up (SLU bit 6)
-            mmio_write32(REG_CTRL, mmio_read32(REG_CTRL) | (1U << 6));
+            mmio_write32(REG_CTRL, (1U << 6));
 
             // Read MAC address from EEPROM
             uint16_t m0 = e1000_read_eeprom(0);
