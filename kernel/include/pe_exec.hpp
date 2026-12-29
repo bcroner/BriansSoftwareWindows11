@@ -9,5 +9,6 @@ namespace BriansKernel {
 
 void pe_install_sample_exe();
 bool pe_execute_buffer(const uint8_t* imageData, size_t imageSize);
+uint32_t pe_spawn_background(const char* procName, const uint8_t* imageData, size_t imageSize);
 
 } // namespace BriansKernel

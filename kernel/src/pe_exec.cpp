@@ -415,3 +415,141 @@ bool pe_execute_buffer(const uint8_t* imageData, size_t imageSize) {
 }
 
 } // namespace BriansKernel
+
+namespace BriansKernel {
+
+uint32_t pe_spawn_background(const char* procName, const uint8_t* imageData, size_t imageSize) {
+    if (!imageData || imageSize < sizeof(DosHeader)) return 0;
+
+    const auto* dos = reinterpret_cast<const DosHeader*>(imageData);
+    if (dos->e_magic != 0x5A4D) return 0;
+    uint32_t peSig = *reinterpret_cast<const uint32_t*>(imageData + dos->e_lfanew);
+    if (peSig != 0x00004550) return 0;
+
+    const auto* fh = reinterpret_cast<const FileHeader*>(imageData + dos->e_lfanew + 4);
+    const auto* opt = reinterpret_cast<const OptionalHeader64*>(imageData + dos->e_lfanew + 4 + sizeof(FileHeader));
+    if (fh->Machine != 0x8664 || opt->Magic != 0x020B) return 0;
+
+    AddressSpace* procSpace = vmm_create_process_space();
+    if (!procSpace) return 0;
+
+    uint64_t imageBase = opt->ImageBase ? opt->ImageBase : 0x0000000140000000ULL;
+    size_t numPages = (opt->SizeOfImage + 4095) / 4096;
+    if (numPages > 32) numPages = 32;
+
+    void* ownedPages[36] = {};
+    size_t ownedCount = 0;
+
+    void* physPages[32] = {};
+    for (size_t p = 0; p < numPages; ++p) {
+        physPages[p] = pmm_alloc_page();
+        if (!physPages[p]) {
+            vmm_destroy_process_space(procSpace);
+            return 0;
+        }
+        mem_zero(physPages[p], 4096);
+        ownedPages[ownedCount++] = physPages[p];
+        vmm_map_user_page(procSpace, imageBase + p * 4096,
+                          reinterpret_cast<uint64_t>(physPages[p]), true);
+    }
+
+    auto write_image_bytes = [&](uint32_t rva, const void* src, size_t len) {
+        const auto* s = static_cast<const uint8_t*>(src);
+        for (size_t i = 0; i < len; ++i) {
+            uint32_t off = rva + static_cast<uint32_t>(i);
+            size_t pageIdx = off / 4096;
+            size_t pageOff = off % 4096;
+            if (pageIdx < numPages) {
+                static_cast<uint8_t*>(physPages[pageIdx])[pageOff] = s[i];
+            }
+        }
+    };
+
+    auto read_image_u64 = [&](uint32_t rva) -> uint64_t {
+        uint64_t val = 0;
+        for (size_t b = 0; b < 8; ++b) {
+            uint32_t off = rva + static_cast<uint32_t>(b);
+            size_t pageIdx = off / 4096;
+            size_t pageOff = off % 4096;
+            if (pageIdx >= numPages) return 0;
+            uint64_t byteVal = static_cast<uint8_t*>(physPages[pageIdx])[pageOff];
+            val |= (byteVal << (b * 8));
+        }
+        return val;
+    };
+
+    auto read_image_cstr = [&](uint32_t rva, char* out, size_t maxLen) {
+        for (size_t i = 0; i + 1 < maxLen; ++i) {
+            uint32_t off = rva + static_cast<uint32_t>(i);
+            size_t pageIdx = off / 4096;
+            size_t pageOff = off % 4096;
+            if (pageIdx >= numPages) { out[i] = '\0'; return; }
+            char c = static_cast<char>(static_cast<uint8_t*>(physPages[pageIdx])[pageOff]);
+            out[i] = c;
+            if (c == '\0') return;
+        }
+        out[maxLen - 1] = '\0';
+    };
+
+    size_t secOff = dos->e_lfanew + 4 + sizeof(FileHeader) + fh->SizeOfOptionalHeader;
+    const auto* sections = reinterpret_cast<const SectionHeader*>(imageData + secOff);
+    for (uint16_t i = 0; i < fh->NumberOfSections; ++i) {
+        if (sections[i].PointerToRawData + sections[i].SizeOfRawData <= imageSize) {
+            write_image_bytes(sections[i].VirtualAddress,
+                              imageData + sections[i].PointerToRawData,
+                              sections[i].SizeOfRawData);
+        }
+    }
+
+    void* physThunkPage = pmm_alloc_page();
+    void* physStackPage = pmm_alloc_page();
+    mem_zero(physThunkPage, 4096);
+    mem_zero(physStackPage, 4096);
+    ownedPages[ownedCount++] = physThunkPage;
+    ownedPages[ownedCount++] = physStackPage;
+
+    uint64_t virtThunkBase = imageBase + (numPages + 1) * 4096;
+    uint64_t virtStackBase = imageBase + (numPages + 3) * 4096;
+    vmm_map_user_page(procSpace, virtThunkBase, reinterpret_cast<uint64_t>(physThunkPage), false);
+    vmm_map_user_page(procSpace, virtStackBase, reinterpret_cast<uint64_t>(physStackPage), true);
+
+    size_t thunkOff = 0;
+    if (opt->NumberOfRvaAndSizes > 1 && opt->DataDirectory[1].VirtualAddress != 0) {
+        uint32_t impRva = opt->DataDirectory[1].VirtualAddress;
+        while (true) {
+            uint32_t oftRva  = static_cast<uint32_t>(read_image_u64(impRva) & 0xFFFFFFFF);
+            uint32_t nameRva = static_cast<uint32_t>(read_image_u64(impRva + 12) & 0xFFFFFFFF);
+            uint32_t iatRva  = static_cast<uint32_t>(read_image_u64(impRva + 16) & 0xFFFFFFFF);
+            if (nameRva == 0 && iatRva == 0) break;
+
+            uint32_t curLookup = oftRva ? oftRva : iatRva;
+            uint32_t curIat = iatRva;
+            while (true) {
+                uint64_t entry = read_image_u64(curLookup);
+                if (entry == 0) break;
+                char funcName[64];
+                read_image_cstr(static_cast<uint32_t>(entry & 0x7FFFFFFFULL) + 2, funcName, sizeof(funcName));
+                uint64_t bridge = 0;
+                if (str_eq(funcName, "ExitProcess")) {
+                    // Background Ring-3 processes call SYS_EXIT_BG_PROCESS (99)
+                    bridge = virtThunkBase + thunkOff;
+                    uint8_t code[] = { 0xB8, 0x63, 0x00, 0x00, 0x00, 0x0F, 0x05 };
+                    mem_copy(static_cast<uint8_t*>(physThunkPage) + thunkOff, code, sizeof(code));
+                    thunkOff += 16;
+                } else {
+                    bridge = build_ring3_thunk(static_cast<uint8_t*>(physThunkPage), virtThunkBase, thunkOff, funcName);
+                }
+                if (bridge == 0) return 0;
+                write_image_bytes(curIat, &bridge, sizeof(uint64_t));
+                curLookup += 8;
+                curIat += 8;
+            }
+            impRva += sizeof(ImportDesc);
+        }
+    }
+
+    return scheduler_spawn_ring3(procName, imageBase + opt->AddressOfEntryPoint,
+                                 virtStackBase + 4088, procSpace, ownedPages, ownedCount);
+}
+
+} // namespace BriansKernel

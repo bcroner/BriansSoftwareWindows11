@@ -106,6 +106,9 @@ if command -v clang++ >/dev/null 2>&1 && [[ -n "${LLD_LINK_BIN}" ]]; then
     clang++ --target=x86_64-pc-windows-msvc -O2 -ffreestanding -fno-exceptions -fno-rtti -mno-stack-arg-probe -mno-sse -mno-sse2 -c user_apps/netfetch_app.cpp -o build/netfetch_app.obj
     "${LLD_LINK_BIN}" /SUBSYSTEM:CONSOLE /ENTRY:mainCRTStartup /NODEFAULTLIB /FIXED /BASE:0x140000000 /OUT:build/NETFETCH.EXE build/netfetch_app.obj build/kernel32_stub.lib
     python3 tools/inject_fat32.py "${DISK_IMG}" build/NETFETCH.EXE NETFETCH.EXE
+    clang++ --target=x86_64-pc-windows-msvc -O2 -ffreestanding -fno-exceptions -fno-rtti -mno-stack-arg-probe -mno-sse -mno-sse2 -c user_apps/worker_app.cpp -o build/worker_app.obj
+    "${LLD_LINK_BIN}" /SUBSYSTEM:CONSOLE /ENTRY:mainCRTStartup /NODEFAULTLIB /FIXED /BASE:0x140000000 /OUT:build/WORKER.EXE build/worker_app.obj build/kernel32_stub.lib
+    python3 tools/inject_fat32.py "${DISK_IMG}" build/WORKER.EXE WORKER.EXE
 fi
 
 echo "[2/3] Generating bootable ISO image..." 

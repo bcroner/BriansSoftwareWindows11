@@ -4,11 +4,15 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include "vmm.hpp"
 
 namespace BriansKernel {
 
 void scheduler_init();
 void scheduler_spawn(const char* name, void (*entryPoint)());
+uint32_t scheduler_spawn_ring3(const char* name, uint64_t entryRip, uint64_t userRsp,
+                               AddressSpace* procSpace, void** ownedPages, size_t ownedPageCount);
+void scheduler_exit_current_ring3();
 void scheduler_yield();
 void scheduler_on_timer_tick();
 void scheduler_print_tasks();

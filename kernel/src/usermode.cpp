@@ -6,6 +6,7 @@
 #include "keyboard.hpp"
 #include "fat32.hpp"
 #include "net.hpp"
+#include "scheduler.hpp"
 
 namespace {
 
@@ -124,6 +125,9 @@ uint64_t syscall_dispatch_c(uint64_t syscallNum, uint64_t arg1, uint64_t arg2, u
             return 1;
         }
         return 0;
+    }
+    if (syscallNum == 99) { // SYS_EXIT_BG_PROCESS
+        BriansKernel::scheduler_exit_current_ring3();
     }
     return 0; // SYS_EXIT
 }

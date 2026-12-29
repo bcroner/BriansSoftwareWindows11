@@ -28,6 +28,33 @@ int32_t g_dragOffsetY = 0;
 BriansKernel::VfsNode* g_expItems[10];
 int g_expItemCount = 0;
 
+bool g_startMenuOpen = false;
+
+void draw_start_menu_popup() {
+    if (!g_startMenuOpen || !g_fb.available) return;
+    uint32_t mw = 340, mh = 250;
+    uint32_t mx = (g_fb.width - mw) / 2;
+    uint32_t my = g_fb.height - 48 - mh - 10;
+
+    BriansKernel::fb_fill_rect(g_fb, mx - 2, my - 2, mw + 4, mh + 4, 0xFF38B6FF);
+    BriansKernel::fb_fill_rect(g_fb, mx, my, mw, mh, 0xFF141E30);
+    BriansKernel::fb_draw_string(g_fb, mx + 16, my + 14, "BriansSoftwareWindows11 Start", 0xFFF8FAFC, 0xFF141E30);
+    BriansKernel::fb_fill_rect(g_fb, mx + 14, my + 36, mw - 28, 2, 0xFF334155);
+
+    BriansKernel::fb_fill_rect(g_fb, mx + 18, my + 50, 144, 44, 0xFF1E293B);
+    BriansKernel::fb_draw_string(g_fb, mx + 30, my + 64, "Terminal", 0xFF38B6FF, 0xFF1E293B);
+
+    BriansKernel::fb_fill_rect(g_fb, mx + 178, my + 50, 144, 44, 0xFF1E293B);
+    BriansKernel::fb_draw_string(g_fb, mx + 190, my + 64, "File Explorer", 0xFFFFB703, 0xFF1E293B);
+
+    BriansKernel::fb_fill_rect(g_fb, mx + 18, my + 106, 144, 44, 0xFF1E293B);
+    BriansKernel::fb_draw_string(g_fb, mx + 30, my + 120, "DHCP + Ping", 0xFF2EC4B6, 0xFF1E293B);
+
+    BriansKernel::fb_fill_rect(g_fb, mx + 178, my + 106, 144, 44, 0xFF3F1D2E);
+    BriansKernel::fb_draw_string(g_fb, mx + 190, my + 120, "Reboot", 0xFFFCA5A5, 0xFF3F1D2E);
+}
+
+
 void bring_to_front(int winIdx) {
     if (g_zOrder[1] == winIdx) return;
     g_zOrder[0] = g_zOrder[1];
@@ -154,6 +181,7 @@ void compositor_render_all() {
 
     fb_draw_string(g_fb, g_fb.width - 140, tbY + 16, "AGPLv3 | x86_64", 0xFF94A3B8, 0xFF0D1321);
 
+    draw_start_menu_popup();
     if (compositor_is_terminal_visible()) {
         console_redraw_buffer();
     }
@@ -185,8 +213,13 @@ void compositor_on_mouse_down(uint32_t x, uint32_t y) {
     uint32_t tbY = g_fb.height - 48;
     uint32_t startX = (g_fb.width / 2) - 140;
 
-    // Taskbar pills
+    // Taskbar Start Button & Pills
     if (y >= tbY) {
+        if (x >= startX - 6 && x <= startX + 28) {
+            g_startMenuOpen = !g_startMenuOpen;
+            compositor_render_all();
+            return;
+        }
         if (x >= startX + 38 && x <= startX + 142) {
             compositor_toggle_minimize(WindowId::Terminal);
             return;

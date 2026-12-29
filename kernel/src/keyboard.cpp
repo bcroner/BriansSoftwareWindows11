@@ -146,7 +146,7 @@ void run_command_str(const char* cmd) {
     clean[len] = '\0';
 
     if (str_eq(clean, "help")) {
-        BriansKernel::console_print("Commands: help, ver, sysinfo, meminfo, ps, netinfo, dhcp, ping, nslookup, curl, dir, cd, mkdir, type, echo, run, fat32dir, fat32save, fat32read, fat32run, cls, reboot\n");
+        BriansKernel::console_print("Commands: help, ver, sysinfo, meminfo, ps, netinfo, dhcp, ping, nslookup, curl, dir, cd, mkdir, type, echo, run, fat32dir, fat32save, fat32read, fat32run, fat32start, start, cls, reboot\n");
     } else if (str_eq(clean, "ver")) {
         BriansKernel::console_print("BriansSoftwareWindows11 Pro [Version 0.1.0-AGPLv3]\n");
     } else if (str_eq(clean, "sysinfo")) {
@@ -236,6 +236,33 @@ void run_command_str(const char* cmd) {
             BriansKernel::pe_execute_buffer(exe->data, exe->size);
         } else {
             BriansKernel::console_print("Executable not found.\n");
+        }
+    } else if (str_starts_with(clean, "start ")) {
+        BriansKernel::VfsNode* exe = BriansKernel::ramfs_find_child(BriansKernel::ramfs_cwd(), clean + 6);
+        if (exe && !exe->isDirectory && exe->data) {
+            uint32_t pid = BriansKernel::pe_spawn_background(exe->name, exe->data, exe->size);
+            if (pid) {
+                BriansKernel::console_print("[SPAWN] Launched Ring-3 PID ");
+                print_u64(pid);
+                BriansKernel::console_print(" in background CR3!\n");
+            }
+        } else {
+            BriansKernel::console_print("Executable not found.\n");
+        }
+    } else if (str_starts_with(clean, "fat32start ")) {
+        auto* buf = static_cast<uint8_t*>(BriansKernel::kmalloc(32768));
+        uint32_t sz = 0;
+        if (buf && BriansKernel::fat32_read_file_83(clean + 11, buf, 32768, &sz)) {
+            uint32_t pid = BriansKernel::pe_spawn_background(clean + 11, buf, sz);
+            BriansKernel::kfree(buf);
+            if (pid) {
+                BriansKernel::console_print("[SPAWN] Launched FAT32 Ring-3 PID ");
+                print_u64(pid);
+                BriansKernel::console_print(" in background CR3!\n");
+            }
+        } else {
+            if (buf) BriansKernel::kfree(buf);
+            BriansKernel::console_print("[FAT32] Executable not found.\n");
         }
     } else if (str_eq(clean, "cls")) {
         BriansKernel::console_clear();
