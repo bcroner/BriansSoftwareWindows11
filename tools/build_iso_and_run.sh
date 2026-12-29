@@ -90,11 +90,17 @@ menuentry "BriansSoftwareWindows11 Pro (AGPLv3)" {
 }
 GRUBCFG
 
-if command -v clang++ >/dev/null 2>&1 && command -v lld-link >/dev/null 2>&1; then
+LLD_LINK_BIN="$(command -v lld-link || true)"
+if [[ -z "${LLD_LINK_BIN}" && -x "/opt/homebrew/opt/llvm/bin/lld-link" ]]; then
+    LLD_LINK_BIN="/opt/homebrew/opt/llvm/bin/lld-link"
+elif [[ -z "${LLD_LINK_BIN}" && -x "/usr/local/opt/llvm/bin/lld-link" ]]; then
+    LLD_LINK_BIN="/usr/local/opt/llvm/bin/lld-link"
+fi
+
+if command -v clang++ >/dev/null 2>&1 && [[ -n "${LLD_LINK_BIN}" ]]; then
     echo "[1.5/3] Cross-compiling standalone Win32 PE32+ SYSINFO.EXE..."
-    llvm-dlltool -m i386:x86-64 -d user_apps/kernel32_stub.def -l build/kernel32_stub.lib
     clang++ --target=x86_64-pc-windows-msvc -O2 -ffreestanding -fno-exceptions -fno-rtti -mno-stack-arg-probe -c user_apps/sysinfo_app.cpp -o build/sysinfo_app.obj
-    lld-link /SUBSYSTEM:CONSOLE /ENTRY:mainCRTStartup /NODEFAULTLIB /FIXED /BASE:0x140000000 /OUT:build/SYSINFO.EXE build/sysinfo_app.obj build/kernel32_stub.lib
+    "${LLD_LINK_BIN}" /SUBSYSTEM:CONSOLE /ENTRY:mainCRTStartup /NODEFAULTLIB /FIXED /BASE:0x140000000 /DEF:user_apps/kernel32_stub.def /OUT:build/SYSINFO.EXE build/sysinfo_app.obj
     python3 tools/inject_fat32.py "${DISK_IMG}" build/SYSINFO.EXE SYSINFO.EXE
 fi
 
