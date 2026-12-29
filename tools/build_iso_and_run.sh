@@ -151,7 +151,7 @@ qemu-system-x86_64 \
     ${QEMU_FW_ARGS[@]+"${QEMU_FW_ARGS[@]}"} \
     -cdrom "${ISO_FILE}" \
     -drive file="${DISK_IMG}",format=raw,index=0,media=disk \
-    -netdev user,id=net0 -device e1000,netdev=net0 \
+    -netdev user,id=net0,dns=8.8.8.8 -device e1000,netdev=net0 \
     -m 512M \
     -serial stdio \
     -no-reboot
