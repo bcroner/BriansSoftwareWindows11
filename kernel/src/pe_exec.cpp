@@ -317,10 +317,16 @@ bool pe_execute_buffer(const uint8_t* imageData, size_t imageSize) {
     };
 
     auto read_image_u64 = [&](uint32_t rva) -> uint64_t {
-        size_t pageIdx = rva / 4096;
-        size_t pageOff = rva % 4096;
-        if (pageIdx >= numPages || pageOff + 8 > 4096) return 0;
-        return *reinterpret_cast<const uint64_t*>(static_cast<uint8_t*>(physPages[pageIdx]) + pageOff);
+        uint64_t val = 0;
+        for (size_t b = 0; b < 8; ++b) {
+            uint32_t off = rva + static_cast<uint32_t>(b);
+            size_t pageIdx = off / 4096;
+            size_t pageOff = off % 4096;
+            if (pageIdx >= numPages) return 0;
+            uint64_t byteVal = static_cast<uint8_t*>(physPages[pageIdx])[pageOff];
+            val |= (byteVal << (b * 8));
+        }
+        return val;
     };
 
     auto read_image_cstr = [&](uint32_t rva, char* out, size_t maxLen) {
