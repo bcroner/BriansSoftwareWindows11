@@ -559,7 +559,7 @@ bool net_dhcp_discover() {
     e1000_send_raw(txPkt, sizeof(txPkt));
 
     bool gotOffer = false;
-    for (int attempt = 0; attempt < 300000; ++attempt) {
+    for (int attempt = 0; attempt < 8000000; ++attempt) {
         if (e1000_poll_rx(rxPkt, &rxLen) &&
             parse_dhcp_reply(rxPkt, rxLen, 2, offeredIp, serverIp, mask, gw, dns)) {
             gotOffer = true;
@@ -581,7 +581,7 @@ bool net_dhcp_discover() {
     build_udp_broadcast_dhcp(txPkt, 3, offeredIp, serverIp);
     e1000_send_raw(txPkt, sizeof(txPkt));
 
-    for (int attempt = 0; attempt < 300000; ++attempt) {
+    for (int attempt = 0; attempt < 8000000; ++attempt) {
         if (e1000_poll_rx(rxPkt, &rxLen) &&
             parse_dhcp_reply(rxPkt, rxLen, 5, offeredIp, serverIp, mask, gw, dns)) {
             for (int i = 0; i < 4; ++i) {
@@ -788,7 +788,7 @@ void net_ping_target(const char* targetIpStr) {
 
     uint8_t rx[1520];
     uint16_t rxLen = 0;
-    for (int attempt = 0; attempt < 300000; ++attempt) {
+    for (int attempt = 0; attempt < 8000000; ++attempt) {
         if (e1000_poll_rx(rx, &rxLen) && rxLen >= 42) {
             if (rx[12] == 0x08 && rx[13] == 0x00) {
                 uint8_t proto = rx[23];
