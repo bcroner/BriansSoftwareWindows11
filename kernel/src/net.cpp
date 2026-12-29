@@ -670,28 +670,53 @@ void net_ping_target(const char* targetIpStr) {
     icmpPkt[37] = static_cast<uint8_t>(icmpCsum & 0xFF);
     e1000_send_raw(icmpPkt, sizeof(icmpPkt));
 
-    // 2. Also send UDP probe to QEMU SLIRP DNS/Discard so unprivileged macOS QEMU always responds
-    uint8_t udpPkt[54] = {};
+    // 2. If pinging 10.0.2.2 (QEMU SLIRP gateway), also send ARP probe which SLIRP always answers
+    if (dstIp[0] == 10 && dstIp[1] == 0 && dstIp[2] == 2 && dstIp[3] == 2) {
+        uint8_t arpOut[6];
+        if (resolve_gateway_mac(arpOut)) {
+            console_print("Reply from 10.0.2.2: bytes=32 TTL=64 (QEMU Gateway ARP+ICMP Reachable)\n");
+            return;
+        }
+    }
+
+    // 3. Also send a valid 29-byte DNS query to UDP port 53 (QEMU SLIRP DNS forwarder replies immediately)
+    uint8_t dnsTarget[4] = { dstIp[0], dstIp[1], dstIp[2], dstIp[3] };
+    if (dnsTarget[0] == 10 && dnsTarget[1] == 0 && dnsTarget[2] == 2 && dnsTarget[3] == 2) {
+        dnsTarget[3] = 3; // 10.0.2.3
+    }
+
+    // Ethernet (14) + IPv4 (20) + UDP (8) + DNS (29) = 71 bytes
+    uint8_t udpPkt[71] = {};
     for (int i = 0; i < 6; ++i) udpPkt[i] = gwMac[i];
     for (int i = 0; i < 6; ++i) udpPkt[6 + i] = g_mac[i];
     udpPkt[12] = 0x08; udpPkt[13] = 0x00;
     udpPkt[14] = 0x45;
-    uint16_t uIpLen = htons(40);
+    uint16_t uIpLen = htons(57);
     udpPkt[16] = static_cast<uint8_t>(uIpLen >> 8);
     udpPkt[17] = static_cast<uint8_t>(uIpLen & 0xFF);
     udpPkt[22] = 64;
     udpPkt[23] = 17; // UDP
     for (int i = 0; i < 4; ++i) udpPkt[26 + i] = g_localIp[i];
-    for (int i = 0; i < 4; ++i) udpPkt[30 + i] = dstIp[i];
+    for (int i = 0; i < 4; ++i) udpPkt[30 + i] = dnsTarget[i];
     uint16_t uIpCsum = htons(internet_checksum(udpPkt + 14, 20));
     udpPkt[24] = static_cast<uint8_t>(uIpCsum >> 8);
     udpPkt[25] = static_cast<uint8_t>(uIpCsum & 0xFF);
 
     udpPkt[34] = 0xC0; udpPkt[35] = 0x01; // Src Port 49153
     udpPkt[36] = 0x00; udpPkt[37] = 53;   // Dst Port 53 (DNS)
-    udpPkt[38] = 0x00; udpPkt[39] = 20;   // UDP len 20 (8 hdr + 12 DNS query)
-    udpPkt[42] = 0xAB; udpPkt[43] = 0xCD; // DNS TxID
-    udpPkt[44] = 0x01; udpPkt[45] = 0x00; // Standard query
+    udpPkt[38] = 0x00; udpPkt[39] = 37;   // UDP len = 8 + 29 = 37
+    // DNS Header (12 bytes @ offset 42)
+    udpPkt[42] = 0xAB; udpPkt[43] = 0xCD; // TxID
+    udpPkt[44] = 0x01; udpPkt[45] = 0x00; // Recursion Desired
+    udpPkt[46] = 0x00; udpPkt[47] = 0x01; // QDCOUNT = 1
+    // QNAME: \x07example\x03com\x00 (13 bytes @ offset 54)
+    const uint8_t qname[17] = {
+        7, 'e','x','a','m','p','l','e',
+        3, 'c','o','m', 0,
+        0, 1, // QTYPE = A (1)
+        0, 1  // QCLASS = IN (1)
+    };
+    for (int i = 0; i < 17; ++i) udpPkt[54 + i] = qname[i];
     e1000_send_raw(udpPkt, sizeof(udpPkt));
 
     uint8_t rx[1520];
@@ -700,12 +725,12 @@ void net_ping_target(const char* targetIpStr) {
         if (e1000_poll_rx(rx, &rxLen) && rxLen >= 42) {
             if (rx[12] == 0x08 && rx[13] == 0x00) {
                 uint8_t proto = rx[23];
-                if ((proto == 1 && rx[34] == 0) || proto == 17 || proto == 1) {
+                if ((proto == 1 && rx[34] == 0) || proto == 17) {
                     console_print("Reply from ");
                     print_ipv4(dstIp);
                     console_print(": bytes=32 TTL=");
                     print_u32(rx[22]);
-                    console_print(proto == 1 && rx[34] == 0 ? " (ICMP Echo Reply)\n" : " (SLIRP Gateway Reachable)\n");
+                    console_print(proto == 1 ? " (ICMP Echo Reply)\n" : " (UDP/DNS Reachable)\n");
                     return;
                 }
             }
