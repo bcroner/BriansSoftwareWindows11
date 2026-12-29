@@ -292,6 +292,24 @@ void console_redraw_buffer() {
     draw_cursor(true);
 }
 
+void console_scroll_up() {
+    for (size_t r = 1; r < TERM_ROWS; ++r) {
+        for (size_t c = 0; c < TERM_COLS; ++c) {
+            g_textGrid[r - 1][c] = g_textGrid[r][c];
+        }
+    }
+    for (size_t c = 0; c < TERM_COLS; ++c) {
+        g_textGrid[TERM_ROWS - 1][c] = ' ';
+    }
+    g_cursorRow = TERM_ROWS - 1;
+    if (g_fb.available && BriansKernel::compositor_is_terminal_visible()) {
+        uint32_t tx, ty, tw, th;
+        BriansKernel::compositor_get_terminal_rect(tx, ty, tw, th);
+        BriansKernel::fb_fill_rect(g_fb, tx - 4, ty - 2, tw, th, BG_COLOR);
+        BriansKernel::console_redraw_buffer();
+    }
+}
+
 void console_clear() {
     for (size_t r = 0; r < TERM_ROWS; ++r) {
         for (size_t c = 0; c < TERM_COLS; ++c) {
@@ -318,7 +336,7 @@ void console_putchar(char c) {
     if (c == '\n') {
         g_cursorCol = 0;
         ++g_cursorRow;
-        if (g_cursorRow >= TERM_ROWS) console_clear();
+        if (g_cursorRow >= TERM_ROWS) console_scroll_up();
     } else if (c == '\b') {
         if (g_cursorCol > g_promptLen) {
             --g_cursorCol;
@@ -338,7 +356,7 @@ void console_putchar(char c) {
         if (g_cursorCol >= TERM_COLS) {
             g_cursorCol = 0;
             ++g_cursorRow;
-            if (g_cursorRow >= TERM_ROWS) console_clear();
+            if (g_cursorRow >= TERM_ROWS) console_scroll_up();
         }
     }
 
