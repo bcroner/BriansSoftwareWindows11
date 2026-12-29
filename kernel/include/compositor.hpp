@@ -7,8 +7,15 @@
 
 namespace BriansKernel {
 
+enum class WindowId : uint32_t {
+    Terminal = 0,
+    Explorer = 1
+};
+
 void compositor_init(const FramebufferInfo& fb);
 void compositor_render_all();
+void compositor_open_window(WindowId id);
+void compositor_toggle_minimize(WindowId id);
 void compositor_on_mouse_down(uint32_t x, uint32_t y);
 void compositor_on_mouse_move(uint32_t x, uint32_t y, bool leftDown);
 void compositor_on_mouse_up();
