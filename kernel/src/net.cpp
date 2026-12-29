@@ -1016,3 +1016,209 @@ bool net_dns_lookup(const char* hostname, uint8_t outIp[4]) {
 }
 
 } // namespace BriansKernel
+
+namespace {
+
+uint16_t tcp_checksum(const uint8_t srcIp[4], const uint8_t dstIp[4],
+                      const uint8_t* tcpSeg, size_t tcpLen) {
+    uint8_t pseudo[1600] = {};
+    for (int i = 0; i < 4; ++i) pseudo[i] = srcIp[i];
+    for (int i = 0; i < 4; ++i) pseudo[4 + i] = dstIp[i];
+    pseudo[9]  = 6; // TCP
+    pseudo[10] = static_cast<uint8_t>(tcpLen >> 8);
+    pseudo[11] = static_cast<uint8_t>(tcpLen & 0xFF);
+    for (size_t i = 0; i < tcpLen && (12 + i) < sizeof(pseudo); ++i) {
+        pseudo[12 + i] = tcpSeg[i];
+    }
+    return internet_checksum(pseudo, 12 + tcpLen);
+}
+
+void send_tcp_packet(const uint8_t dstMac[6], const uint8_t dstIp[4],
+                     uint16_t srcPort, uint16_t dstPort,
+                     uint32_t seqNum, uint32_t ackNum, uint8_t flags,
+                     const uint8_t* payload, size_t payloadLen) {
+    size_t tcpLen = 20 + payloadLen;
+    size_t ipLen  = 20 + tcpLen;
+    size_t totLen = 14 + ipLen;
+    if (totLen > 1514) return;
+
+    uint8_t pkt[1518] = {};
+    for (int i = 0; i < 6; ++i) pkt[i] = dstMac[i];
+    for (int i = 0; i < 6; ++i) pkt[6 + i] = g_mac[i];
+    pkt[12] = 0x08; pkt[13] = 0x00;
+
+    // IPv4 Header (@ 14)
+    pkt[14] = 0x45;
+    pkt[16] = static_cast<uint8_t>(ipLen >> 8);
+    pkt[17] = static_cast<uint8_t>(ipLen & 0xFF);
+    pkt[18] = 0x42; pkt[19] = 0x01;
+    pkt[22] = 64;
+    pkt[23] = 6; // TCP
+    for (int i = 0; i < 4; ++i) pkt[26 + i] = g_localIp[i];
+    for (int i = 0; i < 4; ++i) pkt[30 + i] = dstIp[i];
+    uint16_t ipCsum = internet_checksum(pkt + 14, 20);
+    pkt[24] = static_cast<uint8_t>(ipCsum >> 8);
+    pkt[25] = static_cast<uint8_t>(ipCsum & 0xFF);
+
+    // TCP Header (@ 34)
+    uint8_t* tcp = pkt + 34;
+    tcp[0]  = static_cast<uint8_t>(srcPort >> 8);
+    tcp[1]  = static_cast<uint8_t>(srcPort & 0xFF);
+    tcp[2]  = static_cast<uint8_t>(dstPort >> 8);
+    tcp[3]  = static_cast<uint8_t>(dstPort & 0xFF);
+    tcp[4]  = static_cast<uint8_t>((seqNum >> 24) & 0xFF);
+    tcp[5]  = static_cast<uint8_t>((seqNum >> 16) & 0xFF);
+    tcp[6]  = static_cast<uint8_t>((seqNum >> 8) & 0xFF);
+    tcp[7]  = static_cast<uint8_t>(seqNum & 0xFF);
+    tcp[8]  = static_cast<uint8_t>((ackNum >> 24) & 0xFF);
+    tcp[9]  = static_cast<uint8_t>((ackNum >> 16) & 0xFF);
+    tcp[10] = static_cast<uint8_t>((ackNum >> 8) & 0xFF);
+    tcp[11] = static_cast<uint8_t>(ackNum & 0xFF);
+    tcp[12] = 0x50; // Data offset = 5 (20 bytes)
+    tcp[13] = flags;
+    tcp[14] = 0x40; tcp[15] = 0x00; // Window = 16384
+
+    for (size_t i = 0; i < payloadLen; ++i) {
+        tcp[20 + i] = payload[i];
+    }
+
+    uint16_t csum = tcp_checksum(g_localIp, dstIp, tcp, tcpLen);
+    tcp[16] = static_cast<uint8_t>(csum >> 8);
+    tcp[17] = static_cast<uint8_t>(csum & 0xFF);
+
+    e1000_send_raw(pkt, totLen);
+}
+
+uint32_t read_be32(const uint8_t* p) {
+    return (static_cast<uint32_t>(p[0]) << 24) |
+           (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8)  |
+           static_cast<uint32_t>(p[3]);
+}
+
+} // namespace
+
+namespace BriansKernel {
+
+bool net_http_get(const char* hostname) {
+    if (!g_nicReady) {
+        console_print("[HTTP] Intel E1000 NIC offline.\n");
+        return false;
+    }
+    if (!hostname || hostname[0] == '\0') {
+        console_print("Usage: curl <hostname>\n");
+        return false;
+    }
+
+    uint8_t dstIp[4] = {};
+    if (!net_dns_lookup(hostname, dstIp)) {
+        return false;
+    }
+
+    uint8_t gwMac[6];
+    if (g_hasGatewayMac) {
+        for (int i = 0; i < 6; ++i) gwMac[i] = g_gatewayMac[i];
+    } else if (!resolve_gateway_mac(gwMac)) {
+        console_print("[HTTP] Gateway ARP failed.\n");
+        return false;
+    }
+
+    uint16_t srcPort = 49800;
+    uint16_t dstPort = 80;
+    uint32_t clientSeq = 0x10203040;
+    uint32_t serverSeq = 0;
+
+    console_print("[TCP] SYN -> ");
+    print_ipv4(dstIp);
+    console_print(":80...\n");
+
+    // 1. Send TCP SYN (0x02)
+    send_tcp_packet(gwMac, dstIp, srcPort, dstPort, clientSeq, 0, 0x02, nullptr, 0);
+
+    uint8_t rx[1520];
+    uint16_t rxLen = 0;
+    bool connected = false;
+
+    for (int spin = 0; spin < 4000000; ++spin) {
+        asm volatile("pause");
+        if (e1000_poll_rx(rx, &rxLen) && rxLen >= 54) {
+            if (rx[12] != 0x08 || rx[13] != 0x00 || rx[23] != 6) continue;
+            uint16_t rDstPort = (static_cast<uint16_t>(rx[36]) << 8) | rx[37];
+            uint8_t flags = rx[47];
+            if (rDstPort == srcPort && (flags & 0x12) == 0x12) { // SYN + ACK
+                serverSeq = read_be32(rx + 38);
+                clientSeq += 1;
+                serverSeq += 1;
+                connected = true;
+                break;
+            }
+        }
+    }
+
+    if (!connected) {
+        console_print("[TCP] Handshake timed out.\n");
+        return false;
+    }
+
+    // 2. Send TCP ACK (0x10) to complete 3-way handshake
+    send_tcp_packet(gwMac, dstIp, srcPort, dstPort, clientSeq, serverSeq, 0x10, nullptr, 0);
+    console_print("[TCP] Connected! Sending HTTP/1.0 GET /...\n\n");
+
+    // 3. Build HTTP/1.0 GET Request
+    char req[256];
+    size_t rlen = 0;
+    auto append_str = [&](const char* s) {
+        for (size_t i = 0; s[i] != '\0' && rlen < 250; ++i) req[rlen++] = s[i];
+    };
+    append_str("GET / HTTP/1.0\r\nHost: ");
+    append_str(hostname);
+    append_str("\r\nUser-Agent: BriansOS/0.1\r\nConnection: close\r\n\r\n");
+
+    send_tcp_packet(gwMac, dstIp, srcPort, dstPort, clientSeq, serverSeq, 0x18,
+                    reinterpret_cast<const uint8_t*>(req), rlen);
+    clientSeq += static_cast<uint32_t>(rlen);
+
+    // 4. Receive HTTP response segments and print up to 640 readable chars
+    size_t printedChars = 0;
+    for (int spin = 0; spin < 6000000; ++spin) {
+        asm volatile("pause");
+        if (e1000_poll_rx(rx, &rxLen) && rxLen >= 54) {
+            if (rx[12] != 0x08 || rx[13] != 0x00 || rx[23] != 6) continue;
+            uint16_t rDstPort = (static_cast<uint16_t>(rx[36]) << 8) | rx[37];
+            if (rDstPort != srcPort) continue;
+
+            uint16_t ipTotLen = (static_cast<uint16_t>(rx[16]) << 8) | rx[17];
+            uint8_t ipHdrLen  = (rx[14] & 0x0F) * 4;
+            uint8_t tcpHdrLen = ((rx[14 + ipHdrLen + 12] >> 4) & 0x0F) * 4;
+            uint8_t flags     = rx[14 + ipHdrLen + 13];
+            uint32_t segSeq   = read_be32(rx + 14 + ipHdrLen + 4);
+
+            size_t hdrBytes = 14 + ipHdrLen + tcpHdrLen;
+            size_t dataLen  = (ipTotLen > ipHdrLen + tcpHdrLen) ? (ipTotLen - ipHdrLen - tcpHdrLen) : 0;
+
+            if (dataLen > 0 && hdrBytes + dataLen <= rxLen) {
+                for (size_t b = 0; b < dataLen && printedChars < 640; ++b) {
+                    char ch = static_cast<char>(rx[hdrBytes + b]);
+                    if (ch == '\r') continue;
+                    if (ch == '\n' || (ch >= ' ' && ch <= '~')) {
+                        console_putchar(ch);
+                        ++printedChars;
+                    }
+                }
+                serverSeq = segSeq + static_cast<uint32_t>(dataLen);
+                send_tcp_packet(gwMac, dstIp, srcPort, dstPort, clientSeq, serverSeq, 0x10, nullptr, 0);
+            }
+
+            if (flags & 0x01) { // FIN received
+                serverSeq += 1;
+                send_tcp_packet(gwMac, dstIp, srcPort, dstPort, clientSeq, serverSeq, 0x11, nullptr, 0);
+                break;
+            }
+        }
+    }
+
+    console_print("\n\n[HTTP] Connection closed.\n");
+    return printedChars > 0;
+}
+
+} // namespace BriansKernel

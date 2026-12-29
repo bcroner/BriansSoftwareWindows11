@@ -13,5 +13,6 @@ void net_print_info();
 void net_ping_target(const char* targetIpStr);
 bool net_dhcp_discover();
 bool net_dns_lookup(const char* hostname, uint8_t outIp[4]);
+bool net_http_get(const char* hostname);
 
 } // namespace BriansKernel
