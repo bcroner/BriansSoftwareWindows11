@@ -14,6 +14,8 @@ constexpr size_t STACK_SIZE = 8192;
 struct [[gnu::packed]] InterruptTrapFrame {
     uint64_t r15, r14, r13, r12, r11, r10, r9, r8;
     uint64_t rbp, rdi, rsi, rdx, rcx, rbx, rax;
+    uint64_t intNo;
+    uint64_t errCode;
     uint64_t rip;
     uint64_t cs;
     uint64_t rflags;
@@ -42,14 +44,14 @@ volatile uint64_t g_workerBCycles = 0;
 // Uncooperative CPU-bound worker threads (no yield() calls — preempted purely by IRQ0!)
 void preemptive_worker_a() {
     while (true) {
-        ++g_workerACycles;
+        g_workerACycles = g_workerACycles + 1;
         asm volatile("pause");
     }
 }
 
 void preemptive_worker_b() {
     while (true) {
-        ++g_workerBCycles;
+        g_workerBCycles = g_workerBCycles + 1;
         asm volatile("pause");
     }
 }
@@ -128,6 +130,7 @@ void scheduler_spawn(const char* name, void (*entryPoint)()) {
     frame->rbp = 0; frame->rdi = 0; frame->rsi = 0; frame->rdx = 0;
     frame->rcx = 0; frame->rbx = 0; frame->rax = 0;
 
+    frame->intNo = 32; frame->errCode = 0;
     frame->rip    = reinterpret_cast<uint64_t>(entryPoint);
     frame->cs     = 0x08;     // Ring-0 64-bit Kernel Code Segment
     frame->rflags = 0x202;    // IF=1 (Interrupts Enabled) + Reserved bit 1

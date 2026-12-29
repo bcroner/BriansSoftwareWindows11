@@ -4,6 +4,7 @@
 #include "idt.hpp"
 #include "keyboard.hpp"
 #include "mouse.hpp"
+#include "scheduler.hpp"
 
 extern "C" {
 void isr_0();  void isr_1();  void isr_2();  void isr_3();
@@ -104,9 +105,13 @@ void idt_init() {
 
 } // namespace BriansKernel
 
-extern "C" void interrupt_dispatch(BriansKernel::InterruptFrame* frame) {
+extern "C" uint64_t interrupt_dispatch(BriansKernel::InterruptFrame* frame) {
+    uint64_t nextRsp = reinterpret_cast<uint64_t>(frame);
+
     if (frame->intNo == 32) {
         BriansKernel::desktop_tick_timer();
+        outb(0x20, 0x20);
+        return scheduler_preempt_irq0(nextRsp);
     } else if (frame->intNo == 33) {
         BriansKernel::keyboard_handle_irq();
     } else if (frame->intNo == 44) {
@@ -124,4 +129,5 @@ extern "C" void interrupt_dispatch(BriansKernel::InterruptFrame* frame) {
         }
         outb(0x20, 0x20);
     }
+    return nextRsp;
 }
