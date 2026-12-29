@@ -176,10 +176,11 @@ uint64_t syscall_dispatch_c(uint64_t syscallNum, uint64_t arg1, uint64_t arg2, u
 namespace BriansKernel {
 
 void usermode_init() {
-    auto* kstack = static_cast<uint8_t*>(kmalloc(8192));
-    g_kernel_syscall_rsp = reinterpret_cast<uint64_t>(kstack + 8192);
+    auto* sysStack = static_cast<uint8_t*>(kmalloc(8192));
+    auto* irqStack = static_cast<uint8_t*>(kmalloc(8192));
+    g_kernel_syscall_rsp = reinterpret_cast<uint64_t>(sysStack + 8192);
 
-    g_tss.rsp0 = g_kernel_syscall_rsp;
+    g_tss.rsp0 = reinterpret_cast<uint64_t>(irqStack + 8192);
     g_tss.iomapBase = sizeof(TSS64);
 
     g_gdt.kernelCode = {0, 0, 0, 0x9A, 0x20, 0};
