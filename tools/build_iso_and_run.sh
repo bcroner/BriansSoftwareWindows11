@@ -76,9 +76,12 @@ fi
 cp "${KERNEL_ELF}" "${ISO_ROOT}/boot/brians_kernel.elf"
 
 cat << 'GRUBCFG' > "${ISO_ROOT}/boot/grub/grub.cfg"
+insmod all_video
+insmod efi_gop
+insmod gfxterm
 set timeout=0
 set default=0
-set gfxmode=1280x720x32
+set gfxmode=1280x720x32,auto
 set gfxpayload=keep
 
 menuentry "BriansSoftwareWindows11 Pro (AGPLv3)" {
