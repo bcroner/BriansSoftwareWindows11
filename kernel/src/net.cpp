@@ -567,7 +567,7 @@ bool net_dhcp_discover() {
             console_print(" GW=");
             print_ipv4(g_gatewayIp);
             console_print(" DNS=");
-            print_ipv4(targetDns);
+            print_ipv4(g_dnsIp);
             console_putchar('\n');
             return true;
         }
@@ -905,7 +905,7 @@ bool net_dns_lookup(const char* hostname, uint8_t outIp[4]) {
     pkt[41] = 0x00;
 
     console_print("Server:  ");
-    print_ipv4(g_dnsIp);
+    print_ipv4(targetDns);
     console_print("\nQuery :  ");
     console_print(hostname);
     console_putchar('\n');
