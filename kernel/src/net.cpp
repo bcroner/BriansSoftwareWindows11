@@ -290,7 +290,7 @@ bool net_init() {
             (void)mmio_read32(REG_ICR);
 
             // Set Link Up (SLU bit 6)
-            mmio_write32(REG_CTRL, (1U << 6));
+            mmio_write32(REG_CTRL, (1U << 6) | (1U << 5));
 
             // Read MAC address from EEPROM
             uint16_t m0 = e1000_read_eeprom(0);
@@ -311,9 +311,12 @@ bool net_init() {
             mmio_write32(REG_RAL0, ral);
             mmio_write32(REG_RAH0, rah);
 
-            // Allocate RX/TX descriptor rings
+            // Allocate and zero RX/TX descriptor rings
             g_rxDescs = static_cast<E1000RxDesc*>(pmm_alloc_page());
             g_txDescs = static_cast<E1000TxDesc*>(pmm_alloc_page());
+            auto* rxRaw = reinterpret_cast<uint8_t*>(g_rxDescs);
+            auto* txRaw = reinterpret_cast<uint8_t*>(g_txDescs);
+            for (size_t z = 0; z < 4096; ++z) { rxRaw[z] = 0; txRaw[z] = 0; }
             for (size_t i = 0; i < NUM_RX_DESC; ++i) {
                 g_rxBufs[i] = static_cast<uint8_t*>(pmm_alloc_page());
                 g_rxDescs[i].addr = reinterpret_cast<uint64_t>(g_rxBufs[i]);
