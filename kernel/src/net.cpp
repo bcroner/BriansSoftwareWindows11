@@ -879,9 +879,14 @@ bool net_dns_lookup(const char* hostname, uint8_t outIp[4]) {
     }
 
     uint8_t dnsMac[6];
-    if (!resolve_ip_mac(targetDns, dnsMac)) {
-        console_print("[DNS] ARP resolution failed for 10.0.2.3.\n");
+    if (g_hasGatewayMac) {
+        for (int i = 0; i < 6; ++i) dnsMac[i] = g_gatewayMac[i];
+    } else if (!resolve_gateway_mac(dnsMac)) {
+        console_print("[DNS] ARP resolution failed for gateway 10.0.2.2.\n");
         return false;
+    } else {
+        for (int i = 0; i < 6; ++i) g_gatewayMac[i] = dnsMac[i];
+        g_hasGatewayMac = true;
     }
 
     uint8_t qname[256];
