@@ -278,6 +278,8 @@ void run_command_str(const char* cmd) {
 void execute_command() {
     g_cmdBuf[g_cmdLen] = '\0';
     BriansKernel::console_putchar('\n');
+    // Acknowledge IRQ1 to PIC before running commands so IRQ0 PIT timer ticks during syscalls
+    outb(0x20, 0x20);
     if (g_cmdLen > 0) {
         run_command_str(g_cmdBuf);
     }

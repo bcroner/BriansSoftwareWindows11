@@ -5,6 +5,7 @@
 #include "pmm.hpp"
 #include "vmm.hpp"
 #include "keyboard.hpp"
+extern "C" volatile uint64_t g_kernel_syscall_rsp;
 
 namespace {
 
@@ -110,6 +111,9 @@ extern "C" uint64_t scheduler_preempt_irq0(uint64_t currentRsp) {
         uint64_t nextCr3 = g_tasks[next].cr3Phys;
         g_currentIdx = next;
         ++g_preemptCount;
+        if (g_tasks[next].kernelStackBase != nullptr) {
+            g_kernel_syscall_rsp = reinterpret_cast<uint64_t>(g_tasks[next].kernelStackBase + STACK_SIZE);
+        }
         if (nextCr3 != 0 && nextCr3 != prevCr3) {
             BriansKernel::vmm_switch_cr3(nextCr3);
         }
