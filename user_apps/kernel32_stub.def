@@ -7,3 +7,7 @@ EXPORTS
     WriteFat32File
     DnsLookupHost
     HttpGetHost
+    CreateUserWindow
+    DrawWindowText
+    FillWindowRect
+    SleepTicks

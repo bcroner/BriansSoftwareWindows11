@@ -39,7 +39,9 @@ syscall_entry_stub:
     test %rax, %rax         // SYS_EXIT == 0
     jz .Lsys_exit
 
-    // System V AMD64 C ABI: RDI=syscall_num, RSI=arg1, RDX=arg2, RCX=arg3
+    // System V AMD64 C ABI: RDI=syscall_num, RSI=arg1, RDX=arg2, RCX=arg3, R8=arg4, R9=arg5
+    // Ring-3 passes arg1=RDI, arg2=RSI, arg3=RDX, arg4=R8, arg5=R9
+    mov %r8, %r8            // arg4 -> R8
     mov %rdx, %rcx          // arg3 -> RCX
     mov %rsi, %rdx          // arg2 -> RDX
     mov %rdi, %rsi          // arg1 -> RSI

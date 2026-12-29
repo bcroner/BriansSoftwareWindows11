@@ -333,3 +333,102 @@ void compositor_on_mouse_move(uint32_t x, uint32_t y, bool leftPressed) {
 }
 
 } // namespace BriansKernel
+
+namespace {
+
+constexpr size_t MAX_USER_WINDOWS = 4;
+
+struct UserWindow {
+    bool     active;
+    uint32_t hwnd;
+    uint32_t x, y, w, h;
+    char     title[48];
+    uint32_t bgColor;
+};
+
+UserWindow g_userWindows[MAX_USER_WINDOWS];
+int        g_dragUserWinIdx = -1;
+int32_t    g_dragUserOffX = 0;
+int32_t    g_dragUserOffY = 0;
+
+void render_user_windows() {
+    if (!g_fb.available) return;
+    for (size_t i = 0; i < MAX_USER_WINDOWS; ++i) {
+        const UserWindow& uw = g_userWindows[i];
+        if (!uw.active) continue;
+
+        // Window frame, shadow border, title bar & close button [X]
+        BriansKernel::fb_fill_rect(g_fb, uw.x - 2, uw.y - 2, uw.w + 4, uw.h + 4, 0xFF38B6FF);
+        BriansKernel::fb_fill_rect(g_fb, uw.x, uw.y, uw.w, 30, 0xFF1E293B);
+        BriansKernel::fb_draw_string(g_fb, uw.x + 12, uw.y + 8, uw.title, 0xFFF8FAFC, 0xFF1E293B);
+
+        // Close button [X]
+        BriansKernel::fb_fill_rect(g_fb, uw.x + uw.w - 28, uw.y + 5, 22, 20, 0xFFDC2626);
+        BriansKernel::fb_draw_string(g_fb, uw.x + uw.w - 21, uw.y + 7, "X", 0xFFFFFFFF, 0xFFDC2626);
+
+        // Client area background
+        BriansKernel::fb_fill_rect(g_fb, uw.x, uw.y + 30, uw.w, uw.h - 30, uw.bgColor);
+    }
+}
+
+} // namespace
+
+namespace BriansKernel {
+
+uint32_t compositor_create_user_window(const char* title, uint32_t width, uint32_t height) {
+    if (!g_fb.available) return 0;
+    if (width < 180) width = 180;
+    if (width > 800) width = 800;
+    if (height < 100) height = 100;
+    if (height > 520) height = 520;
+
+    for (size_t i = 0; i < MAX_USER_WINDOWS; ++i) {
+        if (!g_userWindows[i].active) {
+            UserWindow& uw = g_userWindows[i];
+            uw.active  = true;
+            uw.hwnd    = static_cast<uint32_t>(i + 1);
+            uw.x       = 260 + static_cast<uint32_t>(i) * 36;
+            uw.y       = 110 + static_cast<uint32_t>(i) * 32;
+            uw.w       = width;
+            uw.h       = height;
+            uw.bgColor = 0xFF0F172A;
+
+            size_t t = 0;
+            while (title && title[t] != '\0' && t < 47) {
+                uw.title[t] = title[t];
+                ++t;
+            }
+            uw.title[t] = '\0';
+
+            render_user_windows();
+            return uw.hwnd;
+        }
+    }
+    return 0;
+}
+
+void compositor_draw_user_text(uint32_t hwnd, uint32_t x, uint32_t y, const char* text, uint32_t fgColor) {
+    if (!g_fb.available || hwnd == 0 || hwnd > MAX_USER_WINDOWS || !text) return;
+    const UserWindow& uw = g_userWindows[hwnd - 1];
+    if (!uw.active) return;
+
+    uint32_t absX = uw.x + 12 + x;
+    uint32_t absY = uw.y + 38 + y;
+    if (absX + 8 < uw.x + uw.w && absY + 16 < uw.y + uw.h) {
+        fb_draw_string(g_fb, absX, absY, text, fgColor, uw.bgColor);
+    }
+}
+
+void compositor_fill_user_rect(uint32_t hwnd, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t color) {
+    if (!g_fb.available || hwnd == 0 || hwnd > MAX_USER_WINDOWS) return;
+    const UserWindow& uw = g_userWindows[hwnd - 1];
+    if (!uw.active) return;
+
+    uint32_t absX = uw.x + 12 + x;
+    uint32_t absY = uw.y + 38 + y;
+    if (absX + w <= uw.x + uw.w && absY + h <= uw.y + uw.h) {
+        fb_fill_rect(g_fb, absX, absY, w, h, color);
+    }
+}
+
+} // namespace BriansKernel

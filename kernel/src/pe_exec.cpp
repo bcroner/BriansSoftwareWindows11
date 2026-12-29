@@ -168,6 +168,64 @@ uint64_t build_ring3_thunk(uint8_t* physThunkPage, uint64_t virtThunkBase, size_
         offset += 16;
         return virtEntry;
     }
+    if (str_eq(funcName, "CreateUserWindow")) {
+        // Win64 (RCX, RDX, R8) -> SysV (RDI, RSI, RDX); EAX = 7; syscall; ret
+        uint8_t code[] = {
+            0x48, 0x89, 0xCF,
+            0x48, 0x89, 0xD6,
+            0x4C, 0x89, 0xC2,
+            0xB8, 0x07, 0x00, 0x00, 0x00,
+            0x0F, 0x05, 0xC3
+        };
+        mem_copy(physThunkPage + offset, code, sizeof(code));
+        offset += 32;
+        return virtEntry;
+    }
+    if (str_eq(funcName, "DrawWindowText")) {
+        // Win64 (RCX, RDX, R8, R9, [rsp+0x28]) -> (RDI, RSI, RDX, R8, R9); EAX = 8; syscall; ret
+        uint8_t code[] = {
+            0x48, 0x89, 0xCF,             // mov rdi, rcx
+            0x48, 0x89, 0xD6,             // mov rsi, rdx
+            0x4C, 0x89, 0xC2,             // mov rdx, r8
+            0x4D, 0x89, 0xC8,             // mov r8, r9
+            0x4C, 0x8B, 0x4C, 0x24, 0x28, // mov r9, [rsp+0x28]
+            0xB8, 0x08, 0x00, 0x00, 0x00,
+            0x0F, 0x05, 0xC3
+        };
+        mem_copy(physThunkPage + offset, code, sizeof(code));
+        offset += 32;
+        return virtEntry;
+    }
+    if (str_eq(funcName, "FillWindowRect")) {
+        // Win64 (RCX=hwnd, RDX=x, R8=y, R9=w, [rsp+0x28]=h, [rsp+0x30]=color)
+        // Pack h<<32 | w into R8; color into R9; EAX = 9; syscall; ret
+        uint8_t code[] = {
+            0x48, 0x89, 0xCF,             // mov rdi, rcx
+            0x48, 0x89, 0xD6,             // mov rsi, rdx
+            0x4C, 0x89, 0xC2,             // mov rdx, r8
+            0x44, 0x89, 0xC8,             // mov eax, r9d (w)
+            0x4C, 0x8B, 0x44, 0x24, 0x28, // mov r8, [rsp+0x28] (h)
+            0x49, 0xC1, 0xE0, 0x20,       // shl r8, 32
+            0x49, 0x09, 0xC0,             // or r8, rax
+            0x4C, 0x8B, 0x4C, 0x24, 0x30, // mov r9, [rsp+0x30] (color)
+            0xB8, 0x09, 0x00, 0x00, 0x00,
+            0x0F, 0x05, 0xC3
+        };
+        mem_copy(physThunkPage + offset, code, sizeof(code));
+        offset += 48;
+        return virtEntry;
+    }
+    if (str_eq(funcName, "SleepTicks")) {
+        // Win64 (RCX) -> SysV (RDI); EAX = 10; syscall; ret
+        uint8_t code[] = {
+            0x48, 0x89, 0xCF,
+            0xB8, 0x0A, 0x00, 0x00, 0x00,
+            0x0F, 0x05, 0xC3
+        };
+        mem_copy(physThunkPage + offset, code, sizeof(code));
+        offset += 16;
+        return virtEntry;
+    }
     if (str_eq(funcName, "HttpGetHost")) {
         // Win64 (RCX) -> SysV (RDI); EAX = 6; syscall; ret
         uint8_t code[] = {
