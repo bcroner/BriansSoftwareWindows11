@@ -461,7 +461,7 @@ void build_udp_broadcast_dhcp(uint8_t* pkt, uint8_t msgType, const uint8_t offer
     pkt[12] = 0x08; pkt[13] = 0x00; // IPv4
 
     // 2. IPv4 Header (20 bytes @ offset 14: 0.0.0.0 -> 255.255.255.255, Proto 17 = UDP)
-    uint16_t ipTotalLen = htons(288);
+    uint16_t ipTotalLen = 288;
     pkt[14] = 0x45;
     pkt[16] = static_cast<uint8_t>(ipTotalLen >> 8);
     pkt[17] = static_cast<uint8_t>(ipTotalLen & 0xFF);
@@ -474,7 +474,7 @@ void build_udp_broadcast_dhcp(uint8_t* pkt, uint8_t msgType, const uint8_t offer
     pkt[25] = static_cast<uint8_t>(ipCsum & 0xFF);
 
     // 3. UDP Header (8 bytes @ offset 34: Src Port 68 -> Dst Port 67)
-    uint16_t udpLen = htons(268);
+    uint16_t udpLen = 268;
     pkt[34] = 0x00; pkt[35] = 68;
     pkt[36] = 0x00; pkt[37] = 67;
     pkt[38] = static_cast<uint8_t>(udpLen >> 8);
