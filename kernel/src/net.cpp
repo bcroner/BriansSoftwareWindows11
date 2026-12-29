@@ -329,8 +329,8 @@ bool net_init() {
             mmio_write32(REG_RDBAH, 0);
             mmio_write32(REG_RDLEN, NUM_RX_DESC * sizeof(E1000RxDesc));
             mmio_write32(REG_RDH, 0);
-            mmio_write32(REG_RDT, NUM_RX_DESC - 1);
             mmio_write32(REG_RCTL, (1U << 1) | (1U << 3) | (1U << 4) | (1U << 15) | (1U << 26)); // EN|UPE|MPE|BAM|SECRC
+            mmio_write32(REG_RDT, NUM_RX_DESC - 1);
 
             mmio_write32(REG_TDBAL, static_cast<uint32_t>(reinterpret_cast<uint64_t>(g_txDescs) & 0xFFFFFFFF));
             mmio_write32(REG_TDBAH, 0);
