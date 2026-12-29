@@ -856,7 +856,6 @@ bool net_dns_lookup(const char* hostname, uint8_t outIp[4]) {
         return false;
     }
 
-    // DNS Payload = 12-byte header + qname + 4 bytes (QTYPE=A, QCLASS=IN)
     uint16_t dnsLen = static_cast<uint16_t>(12 + qnameLen + 4);
     uint16_t udpLen = static_cast<uint16_t>(8 + dnsLen);
     uint16_t ipLen  = static_cast<uint16_t>(20 + udpLen);
@@ -866,9 +865,8 @@ bool net_dns_lookup(const char* hostname, uint8_t outIp[4]) {
     uint8_t pkt[512] = {};
     for (int i = 0; i < 6; ++i) pkt[i] = gwMac[i];
     for (int i = 0; i < 6; ++i) pkt[6 + i] = g_mac[i];
-    pkt[12] = 0x08; pkt[13] = 0x00; // IPv4
+    pkt[12] = 0x08; pkt[13] = 0x00;
 
-    // IPv4 Header (@ 14)
     pkt[14] = 0x45;
     pkt[16] = static_cast<uint8_t>(ipLen >> 8);
     pkt[17] = static_cast<uint8_t>(ipLen & 0xFF);
@@ -880,22 +878,33 @@ bool net_dns_lookup(const char* hostname, uint8_t outIp[4]) {
     pkt[24] = static_cast<uint8_t>(ipCsum >> 8);
     pkt[25] = static_cast<uint8_t>(ipCsum & 0xFF);
 
-    // UDP Header (@ 34): Src 53530 -> Dst 53
-    pkt[34] = 0xD1; pkt[35] = 0x1A;
-    pkt[36] = 0x00; pkt[37] = 53;
+    pkt[34] = 0xD1; pkt[35] = 0x1A; // Src Port 53530
+    pkt[36] = 0x00; pkt[37] = 53;   // Dst Port 53
     pkt[38] = static_cast<uint8_t>(udpLen >> 8);
     pkt[39] = static_cast<uint8_t>(udpLen & 0xFF);
 
-    // DNS Header (@ 42)
     uint8_t* dns = pkt + 42;
     dns[0] = 0x20; dns[1] = 0x26; // TxID = 0x2026
-    dns[2] = 0x01; dns[3] = 0x00; // Standard Query + Recursion Desired (RD=1)
+    dns[2] = 0x01; dns[3] = 0x00; // RD = 1
     dns[4] = 0x00; dns[5] = 0x01; // QDCOUNT = 1
 
     for (size_t i = 0; i < qnameLen; ++i) dns[12 + i] = qname[i];
     size_t qTail = 12 + qnameLen;
-    dns[qTail + 0] = 0x00; dns[qTail + 1] = 0x01; // QTYPE = A (1)
-    dns[qTail + 2] = 0x00; dns[qTail + 3] = 0x01; // QCLASS = IN (1)
+    dns[qTail + 0] = 0x00; dns[qTail + 1] = 0x01; // QTYPE = A
+    dns[qTail + 2] = 0x00; dns[qTail + 3] = 0x01; // QCLASS = IN
+
+    // Compute valid RFC 768 UDP checksum over pseudo-header + UDP segment
+    uint8_t pseudo[524] = {};
+    for (int i = 0; i < 4; ++i) pseudo[i] = g_localIp[i];
+    for (int i = 0; i < 4; ++i) pseudo[4 + i] = g_dnsIp[i];
+    pseudo[9] = 17;
+    pseudo[10] = static_cast<uint8_t>(udpLen >> 8);
+    pseudo[11] = static_cast<uint8_t>(udpLen & 0xFF);
+    for (size_t i = 0; i < udpLen; ++i) pseudo[12 + i] = pkt[34 + i];
+    uint16_t udpCsum = htons(internet_checksum(pseudo, 12 + udpLen));
+    if (udpCsum == 0) udpCsum = 0xFFFF;
+    pkt[40] = static_cast<uint8_t>(udpCsum >> 8);
+    pkt[41] = static_cast<uint8_t>(udpCsum & 0xFF);
 
     console_print("Server:  ");
     print_ipv4(g_dnsIp);
@@ -903,50 +912,53 @@ bool net_dns_lookup(const char* hostname, uint8_t outIp[4]) {
     console_print(hostname);
     console_putchar('\n');
 
-    e1000_send_raw(pkt, totLen);
-
     uint8_t rx[1520];
     uint16_t rxLen = 0;
-    for (int attempt = 0; attempt < 400000; ++attempt) {
-        if (e1000_poll_rx(rx, &rxLen) && rxLen >= 54) {
-            if (rx[12] != 0x08 || rx[13] != 0x00 || rx[23] != 17) continue;
-            uint16_t dstPort = (static_cast<uint16_t>(rx[36]) << 8) | rx[37];
-            if (dstPort != 0xD11A) continue;
 
-            const uint8_t* rdns = rx + 42;
-            size_t rdnsLen = rxLen - 42;
-            if (rdnsLen < 12 || rdns[0] != 0x20 || rdns[1] != 0x26) continue;
+    // Send up to 3 attempts, waiting ~100 PIT timer interrupts (1 second) per attempt
+    for (int retry = 0; retry < 3; ++retry) {
+        e1000_send_raw(pkt, totLen);
+        for (int waitTick = 0; waitTick < 100; ++waitTick) {
+            asm volatile("hlt");
+            while (e1000_poll_rx(rx, &rxLen)) {
+                if (rxLen < 54 || rx[12] != 0x08 || rx[13] != 0x00 || rx[23] != 17) continue;
+                uint16_t dstPort = (static_cast<uint16_t>(rx[36]) << 8) | rx[37];
+                if (dstPort != 0xD11A) continue;
 
-            uint16_t anCount = (static_cast<uint16_t>(rdns[6]) << 8) | rdns[7];
-            if (anCount == 0) {
-                console_print("[DNS] NXDOMAIN / No A records returned.\n");
-                return false;
-            }
+                const uint8_t* rdns = rx + 42;
+                size_t rdnsLen = rxLen - 42;
+                if (rdnsLen < 12 || rdns[0] != 0x20 || rdns[1] != 0x26) continue;
 
-            // Skip Question section
-            size_t pos = skip_dns_name(rdns, rdnsLen, 12) + 4;
-            bool foundAny = false;
-
-            for (uint16_t a = 0; a < anCount && pos + 10 <= rdnsLen; ++a) {
-                pos = skip_dns_name(rdns, rdnsLen, pos);
-                if (pos + 10 > rdnsLen) break;
-
-                uint16_t rtype  = (static_cast<uint16_t>(rdns[pos]) << 8) | rdns[pos + 1];
-                uint16_t rdlen  = (static_cast<uint16_t>(rdns[pos + 8]) << 8) | rdns[pos + 9];
-                pos += 10;
-
-                if (rtype == 1 && rdlen == 4 && pos + 4 <= rdnsLen) {
-                    if (!foundAny && outIp) {
-                        for (int b = 0; b < 4; ++b) outIp[b] = rdns[pos + b];
-                    }
-                    foundAny = true;
-                    console_print("Address: ");
-                    print_ipv4(rdns + pos);
-                    console_putchar('\n');
+                uint16_t anCount = (static_cast<uint16_t>(rdns[6]) << 8) | rdns[7];
+                if (anCount == 0) {
+                    console_print("[DNS] NXDOMAIN / No A records returned.\n");
+                    return false;
                 }
-                pos += rdlen;
+
+                size_t pos = skip_dns_name(rdns, rdnsLen, 12) + 4;
+                bool foundAny = false;
+
+                for (uint16_t a = 0; a < anCount && pos + 10 <= rdnsLen; ++a) {
+                    pos = skip_dns_name(rdns, rdnsLen, pos);
+                    if (pos + 10 > rdnsLen) break;
+
+                    uint16_t rtype = (static_cast<uint16_t>(rdns[pos]) << 8) | rdns[pos + 1];
+                    uint16_t rdlen = (static_cast<uint16_t>(rdns[pos + 8]) << 8) | rdns[pos + 9];
+                    pos += 10;
+
+                    if (rtype == 1 && rdlen == 4 && pos + 4 <= rdnsLen) {
+                        if (!foundAny && outIp) {
+                            for (int b = 0; b < 4; ++b) outIp[b] = rdns[pos + b];
+                        }
+                        foundAny = true;
+                        console_print("Address: ");
+                        print_ipv4(rdns + pos);
+                        console_putchar('\n');
+                    }
+                    pos += rdlen;
+                }
+                return foundAny;
             }
-            return foundAny;
         }
     }
 
