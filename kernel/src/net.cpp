@@ -200,6 +200,37 @@ bool e1000_poll_rx(uint8_t* outFrame, uint16_t* outLen) {
     return true;
 }
 
+bool resolve_ip_mac(const uint8_t targetIp[4], uint8_t outMac[6]) {
+    uint8_t pkt[42] = {};
+    for (int i = 0; i < 6; ++i) pkt[i] = 0xFF;
+    for (int i = 0; i < 6; ++i) pkt[6 + i] = g_mac[i];
+    pkt[12] = 0x08; pkt[13] = 0x06;
+    pkt[14] = 0x00; pkt[15] = 0x01;
+    pkt[16] = 0x08; pkt[17] = 0x00;
+    pkt[18] = 6;    pkt[19] = 4;
+    pkt[20] = 0x00; pkt[21] = 0x01;
+    for (int i = 0; i < 6; ++i) pkt[22 + i] = g_mac[i];
+    for (int i = 0; i < 4; ++i) pkt[28 + i] = g_localIp[i];
+    for (int i = 0; i < 4; ++i) pkt[38 + i] = targetIp[i];
+
+    e1000_send_raw(pkt, sizeof(pkt));
+
+    uint8_t rx[1520];
+    uint16_t rxLen = 0;
+    for (int attempt = 0; attempt < 200000; ++attempt) {
+        if (e1000_poll_rx(rx, &rxLen) && rxLen >= 42) {
+            if (rx[12] == 0x08 && rx[13] == 0x06 && rx[20] == 0x00 && rx[21] == 0x02) {
+                if (rx[28] == targetIp[0] && rx[29] == targetIp[1] &&
+                    rx[30] == targetIp[2] && rx[31] == targetIp[3]) {
+                    for (int i = 0; i < 6; ++i) outMac[i] = rx[22 + i];
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 bool resolve_gateway_mac(uint8_t outMac[6]) {
     // Ethernet (14) + ARP (28) = 42 bytes
     uint8_t pkt[42] = {};
@@ -842,15 +873,11 @@ bool net_dns_lookup(const char* hostname, uint8_t outIp[4]) {
     uint16_t drainLen = 0;
     while (e1000_poll_rx(drain, &drainLen)) {}
 
-    uint8_t gwMac[6];
-    if (g_hasGatewayMac) {
-        for (int i = 0; i < 6; ++i) gwMac[i] = g_gatewayMac[i];
-    } else if (!resolve_gateway_mac(gwMac)) {
-        console_print("[DNS] Gateway ARP resolution failed.\n");
+
+    uint8_t dnsMac[6];
+    if (!resolve_ip_mac(targetDns, dnsMac)) {
+        console_print("[DNS] ARP resolution failed for DNS server.\n");
         return false;
-    } else {
-        for (int i = 0; i < 6; ++i) g_gatewayMac[i] = gwMac[i];
-        g_hasGatewayMac = true;
     }
 
     uint8_t qname[256];
@@ -867,7 +894,7 @@ bool net_dns_lookup(const char* hostname, uint8_t outIp[4]) {
     if (totLen > 512) return false;
 
     uint8_t pkt[512] = {};
-    for (int i = 0; i < 6; ++i) pkt[i] = gwMac[i];
+    for (int i = 0; i < 6; ++i) pkt[i] = dnsMac[i];
     for (int i = 0; i < 6; ++i) pkt[6 + i] = g_mac[i];
     pkt[12] = 0x08; pkt[13] = 0x00;
 
