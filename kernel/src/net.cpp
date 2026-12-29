@@ -329,10 +329,6 @@ void net_ping_gateway() {
         return;
     }
 
-    if (!g_dhcpLeased) {
-        net_dhcp_discover();
-    }
-
     uint8_t drain[1520];
     uint16_t drainLen = 0;
     while (e1000_poll_rx(drain, &drainLen)) {}
@@ -836,6 +832,10 @@ bool net_dns_lookup(const char* hostname, uint8_t outIp[4]) {
     if (!hostname || hostname[0] == '\0') {
         console_print("Usage: nslookup <hostname>\n");
         return false;
+    }
+
+    if (!g_dhcpLeased) {
+        net_dhcp_discover();
     }
 
     uint8_t drain[1520];
