@@ -776,3 +776,182 @@ void net_ping_target(const char* targetIpStr) {
 }
 
 } // namespace BriansKernel
+
+namespace {
+
+size_t encode_dns_qname(const char* host, uint8_t* outBuf, size_t maxLen) {
+    size_t pos = 0;
+    size_t labelStart = 0;
+    size_t i = 0;
+
+    while (true) {
+        char c = host[i];
+        if (c == '.' || c == '\0') {
+            size_t labelLen = i - labelStart;
+            if (labelLen == 0 || labelLen > 63 || pos + 1 + labelLen >= maxLen) {
+                return 0;
+            }
+            outBuf[pos++] = static_cast<uint8_t>(labelLen);
+            for (size_t j = 0; j < labelLen; ++j) {
+                outBuf[pos++] = static_cast<uint8_t>(host[labelStart + j]);
+            }
+            if (c == '\0') break;
+            labelStart = i + 1;
+        }
+        ++i;
+    }
+    if (pos >= maxLen) return 0;
+    outBuf[pos++] = 0x00; // Root terminator
+    return pos;
+}
+
+size_t skip_dns_name(const uint8_t* dnsMsg, size_t dnsLen, size_t offset) {
+    size_t pos = offset;
+    while (pos < dnsLen) {
+        uint8_t len = dnsMsg[pos];
+        if (len == 0) {
+            return pos + 1;
+        }
+        if ((len & 0xC0) == 0xC0) {
+            return (pos + 2 <= dnsLen) ? (pos + 2) : dnsLen;
+        }
+        pos += 1 + len;
+    }
+    return dnsLen;
+}
+
+} // namespace
+
+namespace BriansKernel {
+
+bool net_dns_lookup(const char* hostname, uint8_t outIp[4]) {
+    if (!g_nicReady) {
+        console_print("[DNS] Intel E1000 NIC offline.\n");
+        return false;
+    }
+    if (!hostname || hostname[0] == '\0') {
+        console_print("Usage: nslookup <hostname>\n");
+        return false;
+    }
+
+    uint8_t drain[1520];
+    uint16_t drainLen = 0;
+    while (e1000_poll_rx(drain, &drainLen)) {}
+
+    uint8_t gwMac[6];
+    if (g_hasGatewayMac) {
+        for (int i = 0; i < 6; ++i) gwMac[i] = g_gatewayMac[i];
+    } else if (!resolve_gateway_mac(gwMac)) {
+        console_print("[DNS] Gateway ARP resolution failed.\n");
+        return false;
+    } else {
+        for (int i = 0; i < 6; ++i) g_gatewayMac[i] = gwMac[i];
+        g_hasGatewayMac = true;
+    }
+
+    uint8_t qname[256];
+    size_t qnameLen = encode_dns_qname(hostname, qname, sizeof(qname));
+    if (qnameLen == 0) {
+        console_print("[DNS] Invalid hostname.\n");
+        return false;
+    }
+
+    // DNS Payload = 12-byte header + qname + 4 bytes (QTYPE=A, QCLASS=IN)
+    uint16_t dnsLen = static_cast<uint16_t>(12 + qnameLen + 4);
+    uint16_t udpLen = static_cast<uint16_t>(8 + dnsLen);
+    uint16_t ipLen  = static_cast<uint16_t>(20 + udpLen);
+    size_t   totLen = 14 + ipLen;
+    if (totLen > 512) return false;
+
+    uint8_t pkt[512] = {};
+    for (int i = 0; i < 6; ++i) pkt[i] = gwMac[i];
+    for (int i = 0; i < 6; ++i) pkt[6 + i] = g_mac[i];
+    pkt[12] = 0x08; pkt[13] = 0x00; // IPv4
+
+    // IPv4 Header (@ 14)
+    pkt[14] = 0x45;
+    pkt[16] = static_cast<uint8_t>(ipLen >> 8);
+    pkt[17] = static_cast<uint8_t>(ipLen & 0xFF);
+    pkt[22] = 64;
+    pkt[23] = 17; // UDP
+    for (int i = 0; i < 4; ++i) pkt[26 + i] = g_localIp[i];
+    for (int i = 0; i < 4; ++i) pkt[30 + i] = g_dnsIp[i];
+    uint16_t ipCsum = htons(internet_checksum(pkt + 14, 20));
+    pkt[24] = static_cast<uint8_t>(ipCsum >> 8);
+    pkt[25] = static_cast<uint8_t>(ipCsum & 0xFF);
+
+    // UDP Header (@ 34): Src 53530 -> Dst 53
+    pkt[34] = 0xD1; pkt[35] = 0x1A;
+    pkt[36] = 0x00; pkt[37] = 53;
+    pkt[38] = static_cast<uint8_t>(udpLen >> 8);
+    pkt[39] = static_cast<uint8_t>(udpLen & 0xFF);
+
+    // DNS Header (@ 42)
+    uint8_t* dns = pkt + 42;
+    dns[0] = 0x20; dns[1] = 0x26; // TxID = 0x2026
+    dns[2] = 0x01; dns[3] = 0x00; // Standard Query + Recursion Desired (RD=1)
+    dns[4] = 0x00; dns[5] = 0x01; // QDCOUNT = 1
+
+    for (size_t i = 0; i < qnameLen; ++i) dns[12 + i] = qname[i];
+    size_t qTail = 12 + qnameLen;
+    dns[qTail + 0] = 0x00; dns[qTail + 1] = 0x01; // QTYPE = A (1)
+    dns[qTail + 2] = 0x00; dns[qTail + 3] = 0x01; // QCLASS = IN (1)
+
+    console_print("Server:  ");
+    print_ipv4(g_dnsIp);
+    console_print("\nQuery :  ");
+    console_print(hostname);
+    console_putchar('\n');
+
+    e1000_send_raw(pkt, totLen);
+
+    uint8_t rx[1520];
+    uint16_t rxLen = 0;
+    for (int attempt = 0; attempt < 400000; ++attempt) {
+        if (e1000_poll_rx(rx, &rxLen) && rxLen >= 54) {
+            if (rx[12] != 0x08 || rx[13] != 0x00 || rx[23] != 17) continue;
+            uint16_t dstPort = (static_cast<uint16_t>(rx[36]) << 8) | rx[37];
+            if (dstPort != 0xD11A) continue;
+
+            const uint8_t* rdns = rx + 42;
+            size_t rdnsLen = rxLen - 42;
+            if (rdnsLen < 12 || rdns[0] != 0x20 || rdns[1] != 0x26) continue;
+
+            uint16_t anCount = (static_cast<uint16_t>(rdns[6]) << 8) | rdns[7];
+            if (anCount == 0) {
+                console_print("[DNS] NXDOMAIN / No A records returned.\n");
+                return false;
+            }
+
+            // Skip Question section
+            size_t pos = skip_dns_name(rdns, rdnsLen, 12) + 4;
+            bool foundAny = false;
+
+            for (uint16_t a = 0; a < anCount && pos + 10 <= rdnsLen; ++a) {
+                pos = skip_dns_name(rdns, rdnsLen, pos);
+                if (pos + 10 > rdnsLen) break;
+
+                uint16_t rtype  = (static_cast<uint16_t>(rdns[pos]) << 8) | rdns[pos + 1];
+                uint16_t rdlen  = (static_cast<uint16_t>(rdns[pos + 8]) << 8) | rdns[pos + 9];
+                pos += 10;
+
+                if (rtype == 1 && rdlen == 4 && pos + 4 <= rdnsLen) {
+                    if (!foundAny && outIp) {
+                        for (int b = 0; b < 4; ++b) outIp[b] = rdns[pos + b];
+                    }
+                    foundAny = true;
+                    console_print("Address: ");
+                    print_ipv4(rdns + pos);
+                    console_putchar('\n');
+                }
+                pos += rdlen;
+            }
+            return foundAny;
+        }
+    }
+
+    console_print("[DNS] Query timed out.\n");
+    return false;
+}
+
+} // namespace BriansKernel
