@@ -156,7 +156,7 @@ uint64_t syscall_dispatch_c(uint64_t syscallNum, uint64_t arg1, uint64_t arg2, u
     if (syscallNum == 10) { // SYS_SLEEP_TICKS(ticks)
         uint64_t target = g_kernel_tick_counter + arg1;
         while (g_kernel_tick_counter < target) {
-            asm volatile("hlt");
+            asm volatile("sti; hlt");
         }
         return 1;
     }
