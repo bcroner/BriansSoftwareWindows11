@@ -327,10 +327,19 @@ void net_ping_gateway() {
         return;
     }
 
+    uint8_t drain[1520];
+    uint16_t drainLen = 0;
+    while (e1000_poll_rx(drain, &drainLen)) {}
+
     uint8_t gwMac[6];
-    if (!resolve_gateway_mac(gwMac)) {
+    if (g_hasGatewayMac) {
+        for (int i = 0; i < 6; ++i) gwMac[i] = g_gatewayMac[i];
+    } else if (!resolve_gateway_mac(gwMac) && !resolve_gateway_mac(gwMac)) {
         console_print("[PING] ARP resolution failed for 10.0.2.2.\n");
         return;
+    } else {
+        for (int i = 0; i < 6; ++i) g_gatewayMac[i] = gwMac[i];
+        g_hasGatewayMac = true;
     }
 
     // Build Ethernet (14) + IPv4 (20) + ICMP Echo Request (16) = 50 bytes
@@ -389,6 +398,8 @@ namespace {
 
 uint8_t g_subnetMask[4] = {255, 255, 255, 0};
 uint8_t g_dnsIp[4]      = {10, 0, 2, 3};
+uint8_t g_gatewayMac[6] = {};
+bool    g_hasGatewayMac = false;
 bool    g_dhcpLeased    = false;
 
 void print_ipv4(const uint8_t ip[4]) {
@@ -548,6 +559,8 @@ bool net_dhcp_discover() {
                 g_gatewayIp[i]  = gw[i];
                 g_dnsIp[i]      = dns[i];
             }
+            for (int m = 0; m < 6; ++m) g_gatewayMac[m] = rxPkt[6 + m];
+            g_hasGatewayMac = true;
             g_dhcpLeased = true;
             console_print("[DHCP] DHCPACK Bound! IP=");
             print_ipv4(g_localIp);
