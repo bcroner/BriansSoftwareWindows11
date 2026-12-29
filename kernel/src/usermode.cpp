@@ -154,7 +154,7 @@ uint64_t syscall_dispatch_c(uint64_t syscallNum, uint64_t arg1, uint64_t arg2, u
         return 1;
     }
     if (syscallNum == 10) { // SYS_SLEEP_TICKS(ticks) via TSC (~15M cycles per 10ms tick)
-        uint64_t totalCycles = arg1 * 15000000ULL;
+        uint64_t totalCycles = arg1 * 400000ULL;
         uint32_t lo = 0, hi = 0;
         asm volatile("rdtsc" : "=a"(lo), "=d"(hi));
         uint64_t start = (static_cast<uint64_t>(hi) << 32) | lo;
