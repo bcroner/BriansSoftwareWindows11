@@ -137,7 +137,7 @@ void handle_echo_command(const char* args) {
 
 void run_command_str(const char* cmd) {
     if (str_eq(cmd, "help")) {
-        BriansKernel::console_print("Commands: help, ver, sysinfo, meminfo, ps, netinfo, ping, dir, cd, mkdir, type, echo, run, fat32dir, fat32save, fat32read, fat32run, cls, reboot\n");
+        BriansKernel::console_print("Commands: help, ver, sysinfo, meminfo, ps, netinfo, dhcp, ping, dir, cd, mkdir, type, echo, run, fat32dir, fat32save, fat32read, fat32run, cls, reboot\n");
     } else if (str_eq(cmd, "ver")) {
         BriansKernel::console_print("BriansSoftwareWindows11 Pro [Version 0.1.0-AGPLv3]\n");
     } else if (str_eq(cmd, "sysinfo")) {
@@ -155,6 +155,8 @@ void run_command_str(const char* cmd) {
         BriansKernel::scheduler_print_tasks();
     } else if (str_eq(cmd, "netinfo")) {
         BriansKernel::net_print_info();
+    } else if (str_eq(cmd, "dhcp")) {
+        BriansKernel::net_dhcp_discover();
     } else if (str_eq(cmd, "ping")) {
         BriansKernel::net_ping_gateway();
     } else if (str_eq(cmd, "fat32dir")) {

@@ -384,3 +384,184 @@ void net_ping_gateway() {
 }
 
 } // namespace BriansKernel
+
+namespace {
+
+uint8_t g_subnetMask[4] = {255, 255, 255, 0};
+uint8_t g_dnsIp[4]      = {10, 0, 2, 3};
+bool    g_dhcpLeased    = false;
+
+void print_ipv4(const uint8_t ip[4]) {
+    for (int i = 0; i < 4; ++i) {
+        print_u32(ip[i]);
+        if (i < 3) BriansKernel::console_putchar('.');
+    }
+}
+
+void build_udp_broadcast_dhcp(uint8_t* pkt, uint8_t msgType, const uint8_t offeredIp[4], const uint8_t serverIp[4]) {
+    // Ethernet (14) + IPv4 (20) + UDP (8) + DHCP (260) = 302 bytes
+    for (int i = 0; i < 302; ++i) pkt[i] = 0;
+
+    // 1. Ethernet Header (Broadcast FF:FF:FF:FF:FF:FF)
+    for (int i = 0; i < 6; ++i) pkt[i] = 0xFF;
+    for (int i = 0; i < 6; ++i) pkt[6 + i] = g_mac[i];
+    pkt[12] = 0x08; pkt[13] = 0x00; // IPv4
+
+    // 2. IPv4 Header (20 bytes @ offset 14: 0.0.0.0 -> 255.255.255.255, Proto 17 = UDP)
+    uint16_t ipTotalLen = htons(288);
+    pkt[14] = 0x45;
+    pkt[16] = static_cast<uint8_t>(ipTotalLen >> 8);
+    pkt[17] = static_cast<uint8_t>(ipTotalLen & 0xFF);
+    pkt[22] = 64;
+    pkt[23] = 17; // UDP
+    for (int i = 0; i < 4; ++i) pkt[30 + i] = 0xFF;
+
+    uint16_t ipCsum = htons(internet_checksum(pkt + 14, 20));
+    pkt[24] = static_cast<uint8_t>(ipCsum >> 8);
+    pkt[25] = static_cast<uint8_t>(ipCsum & 0xFF);
+
+    // 3. UDP Header (8 bytes @ offset 34: Src Port 68 -> Dst Port 67)
+    uint16_t udpLen = htons(268);
+    pkt[34] = 0x00; pkt[35] = 68;
+    pkt[36] = 0x00; pkt[37] = 67;
+    pkt[38] = static_cast<uint8_t>(udpLen >> 8);
+    pkt[39] = static_cast<uint8_t>(udpLen & 0xFF);
+
+    // 4. BOOTP / DHCP Payload (@ offset 42)
+    uint8_t* dhcp = pkt + 42;
+    dhcp[0] = 1; // BOOTREQUEST
+    dhcp[1] = 1; // Ethernet
+    dhcp[2] = 6; // MAC length
+    // Transaction ID (XID = 0x20261229)
+    dhcp[4] = 0x20; dhcp[5] = 0x26; dhcp[6] = 0x12; dhcp[7] = 0x29;
+    // Broadcast flag (0x8000)
+    dhcp[10] = 0x80;
+    // Client Hardware Address (CHADDR @ offset 28)
+    for (int i = 0; i < 6; ++i) dhcp[28 + i] = g_mac[i];
+
+    // Magic Cookie (99.130.83.99 @ offset 236)
+    dhcp[236] = 99; dhcp[237] = 130; dhcp[238] = 83; dhcp[239] = 99;
+
+    // DHCP Options (@ offset 240)
+    int opt = 240;
+    dhcp[opt++] = 53; dhcp[opt++] = 1; dhcp[opt++] = msgType; // 1=DISCOVER, 3=REQUEST
+    if (msgType == 3 && offeredIp && serverIp) {
+        dhcp[opt++] = 50; dhcp[opt++] = 4; // Requested IP
+        for (int i = 0; i < 4; ++i) dhcp[opt++] = offeredIp[i];
+        dhcp[opt++] = 54; dhcp[opt++] = 4; // Server Identifier
+        for (int i = 0; i < 4; ++i) dhcp[opt++] = serverIp[i];
+    }
+    dhcp[opt++] = 55; dhcp[opt++] = 3; dhcp[opt++] = 1; dhcp[opt++] = 3; dhcp[opt++] = 6; // Param list
+    dhcp[opt++] = 255; // End Option
+}
+
+bool parse_dhcp_reply(const uint8_t* rx, uint16_t rxLen, uint8_t expectedType,
+                      uint8_t outYiaddr[4], uint8_t outServer[4],
+                      uint8_t outMask[4], uint8_t outGw[4], uint8_t outDns[4]) {
+    if (rxLen < 282) return false;
+    if (rx[12] != 0x08 || rx[13] != 0x00 || rx[23] != 17) return false;
+
+    uint16_t srcPort = (static_cast<uint16_t>(rx[34]) << 8) | rx[35];
+    uint16_t dstPort = (static_cast<uint16_t>(rx[36]) << 8) | rx[37];
+    if (srcPort != 67 || dstPort != 68) return false;
+
+    const uint8_t* dhcp = rx + 42;
+    if (dhcp[0] != 2) return false; // BOOTREPLY
+    if (dhcp[4] != 0x20 || dhcp[5] != 0x26 || dhcp[6] != 0x12 || dhcp[7] != 0x29) return false;
+
+    for (int i = 0; i < 4; ++i) outYiaddr[i] = dhcp[16 + i];
+
+    uint8_t msgType = 0;
+    size_t maxOpt = rxLen - 42;
+    size_t idx = 240;
+    while (idx < maxOpt) {
+        uint8_t code = dhcp[idx++];
+        if (code == 0) continue;
+        if (code == 255) break;
+        if (idx >= maxOpt) break;
+        uint8_t len = dhcp[idx++];
+        if (idx + len > maxOpt) break;
+
+        if (code == 53 && len >= 1) msgType = dhcp[idx];
+        else if (code == 54 && len >= 4) { for (int i = 0; i < 4; ++i) outServer[i] = dhcp[idx + i]; }
+        else if (code == 1 && len >= 4)  { for (int i = 0; i < 4; ++i) outMask[i] = dhcp[idx + i]; }
+        else if (code == 3 && len >= 4)  { for (int i = 0; i < 4; ++i) outGw[i] = dhcp[idx + i]; }
+        else if (code == 6 && len >= 4)  { for (int i = 0; i < 4; ++i) outDns[i] = dhcp[idx + i]; }
+        idx += len;
+    }
+    return msgType == expectedType;
+}
+
+} // namespace
+
+namespace BriansKernel {
+
+bool net_dhcp_discover() {
+    if (!g_nicReady) {
+        console_print("[DHCP] Intel E1000 NIC offline.\n");
+        return false;
+    }
+
+    uint8_t txPkt[302];
+    uint8_t rxPkt[1520];
+    uint16_t rxLen = 0;
+
+    uint8_t offeredIp[4] = {};
+    uint8_t serverIp[4]  = {};
+    uint8_t mask[4]      = {255, 255, 255, 0};
+    uint8_t gw[4]        = {10, 0, 2, 2};
+    uint8_t dns[4]       = {10, 0, 2, 3};
+
+    console_print("[DHCP] Broadcasting DHCPDISCOVER (UDP 68 -> 67)...\n");
+    build_udp_broadcast_dhcp(txPkt, 1, nullptr, nullptr);
+    e1000_send_raw(txPkt, sizeof(txPkt));
+
+    bool gotOffer = false;
+    for (int attempt = 0; attempt < 300000; ++attempt) {
+        if (e1000_poll_rx(rxPkt, &rxLen) &&
+            parse_dhcp_reply(rxPkt, rxLen, 2, offeredIp, serverIp, mask, gw, dns)) {
+            gotOffer = true;
+            break;
+        }
+    }
+
+    if (!gotOffer) {
+        console_print("[DHCP] Timed out waiting for DHCPOFFER.\n");
+        return false;
+    }
+
+    console_print("[DHCP] Received DHCPOFFER: ");
+    print_ipv4(offeredIp);
+    console_print(" from ");
+    print_ipv4(serverIp);
+    console_putchar('\n');
+
+    build_udp_broadcast_dhcp(txPkt, 3, offeredIp, serverIp);
+    e1000_send_raw(txPkt, sizeof(txPkt));
+
+    for (int attempt = 0; attempt < 300000; ++attempt) {
+        if (e1000_poll_rx(rxPkt, &rxLen) &&
+            parse_dhcp_reply(rxPkt, rxLen, 5, offeredIp, serverIp, mask, gw, dns)) {
+            for (int i = 0; i < 4; ++i) {
+                g_localIp[i]    = offeredIp[i];
+                g_subnetMask[i] = mask[i];
+                g_gatewayIp[i]  = gw[i];
+                g_dnsIp[i]      = dns[i];
+            }
+            g_dhcpLeased = true;
+            console_print("[DHCP] DHCPACK Bound! IP=");
+            print_ipv4(g_localIp);
+            console_print(" GW=");
+            print_ipv4(g_gatewayIp);
+            console_print(" DNS=");
+            print_ipv4(g_dnsIp);
+            console_putchar('\n');
+            return true;
+        }
+    }
+
+    console_print("[DHCP] Timed out waiting for DHCPACK.\n");
+    return false;
+}
+
+} // namespace BriansKernel
