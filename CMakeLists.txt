@@ -21,6 +21,16 @@ endif()
 option(BUILD_SHELL "Build the desktop shell and window manager prototype" ON)
 option(BUILD_WIN32_LAYER "Build the clean-room Win32 API compatibility layer" ON)
 
+add_library(bswin_net STATIC
+    deps/BriansSoftwareNet/src/bs_net.c
+    win32-layer/src/WinNetBridge.cpp
+)
+target_include_directories(bswin_net PUBLIC
+    win32-layer/include
+    deps/BriansSoftwareNet/include
+)
+target_compile_options(bswin_net PRIVATE -w)
+
 if(BUILD_WIN32_LAYER)
     add_subdirectory(win32-layer)
 endif()
