@@ -51,6 +51,12 @@ int main(int argc, char** argv) {
     }
 
     SDL_GLContext glContext = SDL_GL_CreateContext(window);
+    if (!glContext) {
+        std::fprintf(stderr, "SDL_GL_CreateContext Error: %s\n", SDL_GetError());
+        SDL_DestroyWindow(window);
+        SDL_Quit();
+        return 1;
+    }
     SDL_GL_MakeCurrent(window, glContext);
     SDL_GL_SetSwapInterval(1);
 
@@ -58,11 +64,14 @@ int main(int argc, char** argv) {
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    io.ConfigWindowsMoveFromTitleBarOnly = true;
+    io.IniFilename = nullptr; // window positions are the shell's business
 
     ImGui::StyleColorsDark();
     ImGuiStyle& style = ImGui::GetStyle();
     style.WindowRounding = 8.0f;
     style.FrameRounding = 5.0f;
+    style.Colors[ImGuiCol_WindowBg].w = 1.0f;
 
     ImGui_ImplSDL2_InitForOpenGL(window, glContext);
     ImGui_ImplOpenGL3_Init(glslVersion);
@@ -75,12 +84,12 @@ int main(int argc, char** argv) {
         while (SDL_PollEvent(&event)) {
             ImGui_ImplSDL2_ProcessEvent(&event);
             if (event.type == SDL_QUIT) {
-                running = false;
+                running = !shell.requestQuit();
             }
             if (event.type == SDL_WINDOWEVENT &&
                 event.window.event == SDL_WINDOWEVENT_CLOSE &&
                 event.window.windowID == SDL_GetWindowID(window)) {
-                running = false;
+                running = !shell.requestQuit();
             }
         }
 
@@ -91,7 +100,9 @@ int main(int argc, char** argv) {
         shell.render(io.DisplaySize.x, io.DisplaySize.y, running);
 
         ImGui::Render();
-        glViewport(0, 0, static_cast<int>(io.DisplaySize.x), static_cast<int>(io.DisplaySize.y));
+        int pixelW = 0, pixelH = 0; // differs from the window size on Retina displays
+        SDL_GL_GetDrawableSize(window, &pixelW, &pixelH);
+        glViewport(0, 0, pixelW, pixelH);
         glClearColor(0.05f, 0.12f, 0.25f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());

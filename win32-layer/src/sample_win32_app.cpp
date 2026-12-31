@@ -9,6 +9,7 @@ LRESULT WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
     switch (uMsg) {
         case WM_PAINT:
             std::printf("[Win32 App] WM_PAINT received!\n");
+            PostMessageA(hwnd, WM_CLOSE, 0, 0); // this demonstration closes itself after painting once
             return 0;
         case WM_DESTROY:
             std::printf("[Win32 App] WM_DESTROY received -> calling PostQuitMessage(0)\n");
@@ -32,7 +33,8 @@ int main() {
     DWORD written = 0;
     WriteFile(hFile, mem, static_cast<DWORD>(std::strlen(static_cast<char*>(mem))), &written, nullptr);
     CloseHandle(hFile);
-    VirtualFree(mem, 4096, MEM_RELEASE);
+    VirtualFree(mem, 0, MEM_RELEASE);
+    DeleteFileA("win32_test_output.txt");
 
     // Test User32 Window & Message Loop
     WNDCLASSEXA wc{};
@@ -49,7 +51,7 @@ int main() {
     ShowWindow(hwnd, SW_SHOW);
 
     MSG msg{};
-    while (GetMessageA(&msg, nullptr, 0, 0)) {
+    while (GetMessageA(&msg, nullptr, 0, 0) > 0) {
         DispatchMessageA(&msg);
     }
 

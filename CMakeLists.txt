@@ -2,7 +2,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(BriansSoftwareWindows11
-    VERSION 0.1.0
+    VERSION 0.2.0
     DESCRIPTION "Clean-room Win32-compatible OS and Desktop Shell"
     LANGUAGES C CXX
 )
@@ -21,17 +21,24 @@ endif()
 option(BUILD_SHELL "Build the desktop shell and window manager prototype" ON)
 option(BUILD_WIN32_LAYER "Build the clean-room Win32 API compatibility layer" ON)
 
-add_library(bswin_net STATIC
-    deps/BriansSoftwareNet/src/bs_net.c
-    win32-layer/src/WinNetBridge.cpp
-)
-target_include_directories(bswin_net PUBLIC
-    win32-layer/include
-    deps/BriansSoftwareNet/include
-)
-target_compile_options(bswin_net PRIVATE -w)
-
 if(BUILD_WIN32_LAYER)
+    if(WIN32)
+        message(FATAL_ERROR "The Win32 layer brings the Win32 API to macOS and Linux; Windows already has it. Use -DBUILD_WIN32_LAYER=OFF.")
+    endif()
+    if(NOT EXISTS ${CMAKE_SOURCE_DIR}/deps/BriansSoftwareNet/src/bs_net.c)
+        message(FATAL_ERROR "deps/BriansSoftwareNet is empty. Run: git submodule update --init")
+    endif()
+
+    # The shared stack is another repository, so its warnings are not ours to fix.
+    add_library(bs_net STATIC deps/BriansSoftwareNet/src/bs_net.c)
+    target_include_directories(bs_net SYSTEM PUBLIC deps/BriansSoftwareNet/include)
+    target_compile_options(bs_net PRIVATE -w)
+
+    add_library(bswin_net STATIC win32-layer/src/WinNetBridge.cpp)
+    target_include_directories(bswin_net PUBLIC win32-layer/include)
+    target_link_libraries(bswin_net PUBLIC bs_net)
+
+    enable_testing()
     add_subdirectory(win32-layer)
 endif()
 

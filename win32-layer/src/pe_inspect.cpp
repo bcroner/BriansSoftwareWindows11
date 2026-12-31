@@ -8,7 +8,7 @@
 
 // Synthesizes a minimal valid PE32+ executable in memory for self-test verification
 static std::vector<uint8_t> buildSyntheticPE64() {
-    std::vector<uint8_t> img(1024, 0);
+    std::vector<uint8_t> img(0x600, 0);
 
     auto* dos = reinterpret_cast<BriansWin32::ImageDosHeader*>(img.data());
     dos->e_magic = 0x5A4D;

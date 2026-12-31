@@ -21,3 +21,16 @@ target_link_libraries(win32_hello PRIVATE brians_win32)
 
 add_executable(pe_inspect src/pe_inspect.cpp)
 target_link_libraries(pe_inspect PRIVATE brians_win32)
+
+add_executable(win32_layer_test ${CMAKE_SOURCE_DIR}/tests/win32_layer_test.cpp)
+target_link_libraries(win32_layer_test PRIVATE brians_win32 bswin_net)
+
+add_test(NAME win32_hello COMMAND win32_hello)
+add_test(NAME pe_inspect COMMAND pe_inspect)
+# Give the parser a real program when tools/build_iso_and_run.sh has produced one.
+set(BUILT_PROGRAM ${CMAKE_SOURCE_DIR}/build/kernel/isodir/boot/system/hello.exe)
+if(EXISTS ${BUILT_PROGRAM})
+    add_test(NAME win32_layer COMMAND win32_layer_test ${BUILT_PROGRAM})
+else()
+    add_test(NAME win32_layer COMMAND win32_layer_test)
+endif()

@@ -10,8 +10,8 @@ on:
     branches: [ main ]
 
 jobs:
-  build-win32-and-tests:
-    name: Win32 Layer & PE32+ Loader (${{ matrix.os }})
+  hosted:
+    name: Win32 Layer & Desktop Shell (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
@@ -22,18 +22,26 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Configure & Build Win32 Compatibility Layer
+      - name: Install Shell Libraries (Ubuntu)
+        if: runner.os == 'Linux'
         run: |
-          cmake -B build -DBUILD_SHELL=OFF -DBUILD_WIN32_LAYER=ON -DCMAKE_BUILD_TYPE=Release
-          cmake --build build -j4
+          sudo apt-get update
+          sudo apt-get install -y libsdl2-dev libgl1-mesa-dev
+
+      - name: Install Shell Libraries (macOS)
+        if: runner.os == 'macOS'
+        run: brew install sdl2
+
+      - name: Configure & Build
+        run: |
+          cmake -B build/hosted -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/hosted -j4
 
       - name: Run Win32 & PE32+ Self-Tests
-        run: |
-          ./build/win32-layer/win32_hello
-          ./build/win32-layer/pe_inspect
+        run: ctest --test-dir build/hosted --output-on-failure
 
-  build-bootable-iso:
-    name: x86_64 Bare-Metal Kernel & Bootable ISO (Ubuntu)
+  bootable-iso:
+    name: x86_64 Kernel, System DLLs & Bootable ISO (Ubuntu)
     runs-on: ubuntu-latest
 
     steps:
@@ -41,14 +49,20 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Install Cross-Build & ISO Packages
+      - name: Install Cross-Build, ISO & QEMU Packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang lld grub-pc-bin grub-common xorriso mtools
+          sudo apt-get install -y clang lld grub-pc-bin grub-efi-amd64-bin grub-common xorriso mtools \
+            dosfstools qemu-system-x86 ovmf gcc-mingw-w64-x86-64
 
-      - name: Build Full x86_64 Kernel & ISO Image
-        run: |
-          ./tools/build_iso_and_run.sh --no-run
+      - name: Build Kernel, DLLs, Programs, ISO & Disk Image
+        run: ./tools/build_iso_and_run.sh --no-run
+
+      - name: Boot & Test under BIOS
+        run: python3 tests/qemu_smoke_test.py
+
+      - name: Boot & Test under UEFI
+        run: python3 tests/qemu_smoke_test.py --uefi /usr/share/OVMF/OVMF_CODE_4M.fd
 
       - name: Upload Bootable ISO Artifact
         uses: actions/upload-artifact@v4
