@@ -428,6 +428,26 @@ Lconv* localeconv() { static Lconv l = { { ".", "", "", "", "", "", "", "", "", 
 char* setlocale(int, const char* n) { return !n || !*n || strcmp(n, "C") == 0 ? (char*)"C" : nullptr; }
 unsigned ___lc_codepage_func() { return 0; }
 int ___mb_cur_max_func() { return 1; }
+size_t strxfrm(char* d, const char* s, size_t n) { size_t k = len(s); if (n) copy(d, s, n); return k; }
+int _ismbblead(unsigned) { return 0; }
+int wcscoll(const WCHAR* a, const WCHAR* b) { while (*a && *a == *b) { ++a; ++b; } return *a - *b; }
+int wcscmp(const WCHAR* a, const WCHAR* b) { return wcscoll(a, b); }
+size_t wcsxfrm(WCHAR* d, const WCHAR* s, size_t n) { size_t k = 0; for (; s[k]; ++k) if (k + 1 < n) d[k] = s[k]; if (n) d[k < n ? k : n - 1] = 0; return k; }
+WORD towlower(WORD c) { return c >= 'A' && c <= 'Z' ? (WORD)(c + 32) : c; }
+WORD towupper(WORD c) { return c >= 'a' && c <= 'z' ? (WORD)(c - 32) : c; }
+int iswctype(WORD c, WORD type) { // ASCII; the mask bits are the documented _UPPER, _LOWER, ... values
+    if (c > 126) return 0;
+    WORD m = 0;
+    if (c >= 'A' && c <= 'Z') m |= 0x101;
+    if (c >= 'a' && c <= 'z') m |= 0x102;
+    if (c >= '0' && c <= '9') m |= 0x84;
+    if ((c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f')) m |= 0x80;
+    if (space(c)) m |= 0x08;
+    if (c == ' ') m |= 0x40;
+    if (c < 32) m |= 0x20;
+    if (c > 32 && !(m & 0x107)) m |= 0x10;
+    return m & type;
+}
 size_t wcslen(const WCHAR* s) { size_t n = 0; while (s[n]) ++n; return n; }
 
 int isdigit(int c) { return c >= '0' && c <= '9'; }
@@ -548,6 +568,10 @@ int putc(int c, File* f) { return fputc(c, f); }
 int putchar(int c) { init_std(); return fputc(c, &g_files[1]); }
 int fputs(const char* s, File* f) { size_t n = len(s); return put_bytes(f, s, n) == n ? 0 : -1; }
 int puts(const char* s) { init_std(); return fputs(s, &g_files[1]) < 0 || putchar('\n') < 0 ? -1 : 0; }
+// Wide streams carry ASCII, one byte per character.
+WORD getwc(File* f) { int c = get_byte(f); return c < 0 ? (WORD)0xFFFF : (WORD)c; }
+WORD ungetwc(WORD c, File* f) { return ungetc(c == 0xFFFF ? -1 : c, f) < 0 ? (WORD)0xFFFF : c; }
+WORD putwc(WORD c, File* f) { return fputc(c < 128 ? c : '?', f) < 0 ? (WORD)0xFFFF : c; }
 char* fgets(char* s, int n, File* f) {
     int i = 0;
     while (i + 1 < n) { int c = get_byte(f); if (c < 0) break; s[i++] = (char)c; if (c == '\n') break; }
@@ -580,6 +604,38 @@ int _setmode(int, int) { return 0x4000; }
 int remove(const char* n) { return DeleteFileA(n) ? 0 : set_errno(GetLastError()); }
 int rename(const char* a, const char* b) { return MoveFileA(a, b) ? 0 : set_errno(GetLastError()); }
 void perror(const char* s) { init_std(); if (s && *s) { fputs(s, &g_files[2]); fputs(": ", &g_files[2]); } fputs(strerror(g_errno), &g_files[2]); fputs("\n", &g_files[2]); }
+
+int fgetpos(File* f, long long* p) { *p = ftell(f); return *p < 0 ? -1 : 0; }
+int fsetpos(File* f, const long long* p) { return fseek(f, (long)*p, 0); }
+File* _wfopen(const WCHAR* n, const WCHAR* m) {
+    char a[260], b[8];
+    WideCharToMultiByte(65001, 0, n, -1, a, sizeof(a), nullptr, nullptr);
+    WideCharToMultiByte(65001, 0, m, -1, b, sizeof(b), nullptr, nullptr);
+    return fopen(a, b);
+}
+// Descriptors are indexes into the FILE table.
+namespace { File* by_fd(int fd) { init_std(); if (fd >= 0 && fd < MAX_FILES && (g_files[fd].flag & F_USED)) return &g_files[fd]; g_errno = 9; return nullptr; } }
+File* _fdopen(int fd, const char*) { return by_fd(fd); }
+int _write(int fd, const void* p, unsigned n) { File* f = by_fd(fd); if (!f) return -1; flush_out(f); drop_input(f); return raw_write(f, (const char*)p, n) ? (int)n : -1; }
+int _read(int fd, void* p, unsigned n) {
+    File* f = by_fd(fd);
+    DWORD got = 0;
+    if (!f) return -1;
+    if (fd == 0) fflush(&g_files[1]);
+    return ReadFile(st(f).h, p, n, &got, nullptr) ? (int)got : set_errno(GetLastError());
+}
+long long _lseeki64(int fd, long long off, int how) { File* f = by_fd(fd); if (!f || fseek(f, (long)off, how)) return -1; return ftell(f); }
+long long _filelengthi64(int fd) { File* f = by_fd(fd); if (!f) return -1; fflush(f); DWORD n = GetFileSize(st(f).h, nullptr); return n == (DWORD)-1 ? set_errno(GetLastError()) : (long long)n; }
+struct Stat64 { unsigned dev; WORD ino, mode; SHORT nlink, uid, gid; unsigned rdev; long long size, atime, mtime, ctime; };
+int _fstat64(int fd, Stat64* o) {
+    File* f = by_fd(fd);
+    if (!f) return -1;
+    *o = {};
+    o->nlink = 1;
+    o->mode = fd < 3 ? 0x2000 | 0600 : 0x8000 | 0600; // character device or regular file
+    if (fd > 2) o->size = _filelengthi64(fd);
+    return 0;
+}
 
 int vfprintf(File* f, const char* fmt, va_list ap) { return emit(f, fmt, ap); }
 int vprintf(const char* fmt, va_list ap) { init_std(); return emit(&g_files[1], fmt, ap); }
@@ -678,6 +734,14 @@ size_t strftime(char* out, size_t cap, const char* fmt, const Tm* t) {
         n += k;
     }
     if (cap) out[n] = 0;
+    return n;
+}
+size_t wcsftime(WCHAR* out, size_t cap, const WCHAR* fmt, const Tm* t) {
+    char f[128], b[256];
+    WideCharToMultiByte(0, 0, fmt, -1, f, sizeof(f), nullptr, nullptr);
+    size_t n = strftime(b, sizeof(b), f, t);
+    if (n + 1 > cap) return 0;
+    for (size_t i = 0; i <= n; ++i) out[i] = (WCHAR)b[i];
     return n;
 }
 char* asctime(const Tm* t) { static char b[32]; strftime(b, sizeof(b), "%c\n", t); return b; }

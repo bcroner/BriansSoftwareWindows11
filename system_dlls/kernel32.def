@@ -21,6 +21,7 @@ EXPORTS
     FindFirstFileA
     FindNextFileA
     FlushFileBuffers
+    FormatMessageA
     FreeLibrary
     GetCommandLineA
     GetConsoleMode
@@ -39,6 +40,7 @@ EXPORTS
     GetLocalTime
     GetModuleFileNameA
     GetModuleHandleA
+    GetModuleHandleW
     GetProcAddress
     GetProcessHeap
     GetStartupInfoA
@@ -47,6 +49,7 @@ EXPORTS
     GetSystemTicks
     GetSystemTime
     GetSystemTimeAsFileTime
+    GetThreadId
     GetTickCount
     GetTickCount64
     GlobalAlloc
@@ -62,6 +65,7 @@ EXPORTS
     HeapSize
     HttpGet
     HttpGetHost
+    InitializeConditionVariable
     InitializeCriticalSection
     InitializeCriticalSectionAndSpinCount
     IsDBCSLeadByteEx
@@ -69,6 +73,7 @@ EXPORTS
     LeaveCriticalSection
     LoadLibraryA
     LoadLibraryExA
+    LoadLibraryW
     LocalAlloc
     LocalFree
     MoveFileA
@@ -76,10 +81,15 @@ EXPORTS
     OutputDebugStringA
     QueryPerformanceCounter
     QueryPerformanceFrequency
+    RaiseException
     ReadConsoleA
     ReadFat32File
     ReadFile
     RemoveDirectoryA
+    RtlCaptureContext
+    RtlLookupFunctionEntry
+    RtlUnwindEx
+    RtlVirtualUnwind
     SetConsoleMode
     SetCurrentDirectoryA
     SetEndOfFile
@@ -88,6 +98,7 @@ EXPORTS
     SetLastError
     SetUnhandledExceptionFilter
     Sleep
+    SleepConditionVariableCS
     SleepTicks
     TerminateProcess
     TlsAlloc
@@ -101,6 +112,8 @@ EXPORTS
     VirtualProtect
     VirtualQuery
     WaitForSingleObject
+    WakeAllConditionVariable
+    WakeConditionVariable
     WideCharToMultiByte
     WriteConsoleA
     WriteConsoleText

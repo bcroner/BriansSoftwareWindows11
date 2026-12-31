@@ -562,6 +562,14 @@ void EnterCriticalSection(CRITICAL_SECTION* c) { ++c->RecursionCount; }
 BOOL TryEnterCriticalSection(CRITICAL_SECTION* c) { ++c->RecursionCount; return TRUE; }
 void LeaveCriticalSection(CRITICAL_SECTION* c) { --c->RecursionCount; }
 void DeleteCriticalSection(CRITICAL_SECTION*) {}
+void InitializeConditionVariable(void** v) { *v = nullptr; }
+void WakeConditionVariable(void**) {}
+void WakeAllConditionVariable(void**) {}
+BOOL SleepConditionVariableCS(void**, CRITICAL_SECTION*, DWORD ms) { // no other thread exists to wake us
+    Sleep(ms);
+    return fail(1460); // ERROR_TIMEOUT
+}
+DWORD GetThreadId(HANDLE) { return proc().pid; }
 DWORD TlsAlloc() {
     for (DWORD i = 0; i < 64; ++i) if (!(g_tlsUsed >> i & 1)) { g_tlsUsed |= 1ULL << i; g_tlsSlots[i] = nullptr; return i; }
     return (DWORD)-1;
@@ -574,6 +582,41 @@ BOOL TlsSetValue(DWORD i, LPVOID v) { if (i >= 64) return fail(ERROR_INVALID_PAR
 // Hardware faults end the process in the kernel; filters are accepted but not run.
 LPVOID SetUnhandledExceptionFilter(LPVOID f) { static LPVOID cur; LPVOID old = cur; cur = f; return old; }
 LONG UnhandledExceptionFilter(LPVOID) { return 1; }
+[[noreturn]] void RaiseException(DWORD code, DWORD, DWORD, const ULONG_PTR*) {
+    static const char text[] = "This program raised an exception. Exception handling is not available here yet.\n";
+    sys(SYS_CONSOLE_WRITE, text, sizeof(text) - 1);
+    ExitProcess(code);
+}
+// Unwind queries report "no function data"; an actual unwind ends the program.
+void RtlCaptureContext(void* c) { memset(c, 0, 1232); }
+void* RtlLookupFunctionEntry(DWORD64, DWORD64* base, void*) { if (base) *base = 0; return nullptr; }
+void* RtlVirtualUnwind(DWORD, DWORD64, DWORD64, void*, void*, void**, DWORD64*, void*) { return nullptr; }
+[[noreturn]] void RtlUnwindEx(void*, void*, void*, void*, void*, void*) { RaiseException(0xC0000025, 0, 0, nullptr); }
+DWORD FormatMessageA(DWORD flags, LPCVOID, DWORD id, DWORD, LPSTR out, DWORD cap, __builtin_va_list*) {
+    const char* t = "The operation failed.";
+    switch (id) {
+        case 0: t = "The operation completed successfully."; break;
+        case 2: t = "The system cannot find the file specified."; break;
+        case 3: t = "The system cannot find the path specified."; break;
+        case 5: t = "Access is denied."; break;
+        case 6: t = "The handle is invalid."; break;
+        case 8: t = "Not enough memory is available."; break;
+        case 87: t = "The parameter is incorrect."; break;
+        case 112: t = "There is not enough space on the disk."; break;
+        case 126: t = "The specified module could not be found."; break;
+        case 127: t = "The specified procedure could not be found."; break;
+        default: break;
+    }
+    if (flags & 0x100) { // FORMAT_MESSAGE_ALLOCATE_BUFFER: `out` points at the pointer to fill
+        char* p = (char*)heap_alloc(len(t) + 1);
+        if (!p) return 0;
+        copy(p, t, len(t) + 1);
+        *(char**)out = p;
+        return (DWORD)len(p);
+    }
+    copy(out, t, cap);
+    return (DWORD)len(out);
+}
 BOOL IsDebuggerPresent() { return FALSE; }
 void OutputDebugStringA(LPCSTR s) { sys(SYS_CONSOLE_WRITE, s, len(s)); }
 
@@ -619,6 +662,9 @@ int WideCharToMultiByte(UINT, DWORD, const WCHAR* s, int n, LPSTR d, int cap, LP
     }
     return out;
 }
+
+HMODULE GetModuleHandleW(const WCHAR* n) { char a[64]; if (!n) return GetModuleHandleA(nullptr); WideCharToMultiByte(0, 0, n, -1, a, 64, nullptr, nullptr); return GetModuleHandleA(a); }
+HMODULE LoadLibraryW(const WCHAR* n) { char a[64]; WideCharToMultiByte(0, 0, n, -1, a, 64, nullptr, nullptr); return LoadLibraryA(a); }
 
 // ---- Version 0.1 programs: the original BriansOS calls ----
 void WriteConsoleText(const char* s) { sys(SYS_CONSOLE_WRITE, s, len(s)); }

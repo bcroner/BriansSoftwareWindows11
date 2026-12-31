@@ -374,7 +374,7 @@ void draw_taskbar() {
         g_back.clip = saved.intersect(b[i].r);
         g_back.fill(b[i].r, b[i].win == top ? C_LINE : C_TILE);
         g_back.clip = saved.intersect({ b[i].r.x + 10, b[i].r.y, b[i].r.w - 20, b[i].r.h });
-        g_back.text(b[i].r.x + 10, b[i].r.y + 8, w.title, w.minimized ? C_MUTED : w.accent);
+        g_back.text(b[i].r.x + 10, b[i].r.y + 8, w.kind == Kind::Terminal ? "Terminal" : w.title, w.minimized ? C_MUTED : w.accent);
         g_back.clip = saved;
         if (!w.minimized) g_back.fill({ b[i].r.x + 10, b[i].r.y + 29, b[i].r.w - 20, 2 }, w.accent);
     }

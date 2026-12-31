@@ -201,11 +201,20 @@ void kfree(void* ptr) {
     b->state = HEAP_FREE;
     g_heapAllocated -= b->size;
     merge_following(b);
-    for (HeapBlock* p = g_heapHead; p && p < b; p = p->next) {
-        if (p->next == b) {
-            if (p->state == HEAP_FREE) merge_following(p);
-            break;
-        }
+    HeapBlock* prev = nullptr;
+    for (HeapBlock* p = g_heapHead; p && p < b; p = p->next) prev = p;
+    if (prev && prev->state == HEAP_FREE && block_end(prev) == b) {
+        merge_following(prev);
+        b = prev;
+        prev = nullptr;
+        for (HeapBlock* p = g_heapHead; p && p < b; p = p->next) prev = p;
+    }
+    // Give large, page-aligned free runs back, so one big buffer does not stay reserved.
+    size_t bytes = b->size + sizeof(HeapBlock);
+    if (bytes > HEAP_CHUNK_PAGES * PAGE_SIZE && reinterpret_cast<uint64_t>(b) % PAGE_SIZE == 0 && bytes % PAGE_SIZE == 0) {
+        (prev ? prev->next : g_heapHead) = b->next;
+        g_heapReserved -= bytes;
+        BriansKernel::pmm_free_pages(b, bytes / PAGE_SIZE);
     }
 }
 
