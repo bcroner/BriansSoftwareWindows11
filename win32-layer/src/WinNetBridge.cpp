@@ -21,8 +21,7 @@ constexpr int SEND_FLAGS = MSG_NOSIGNAL;
 constexpr int SEND_FLAGS = 0;
 #endif
 
-// BriansSoftwareNet copies names into fixed buffers without checking their
-// length, so anything it could not hold is refused here.
+// Refuses names that DNS cannot carry and requests too long for one packet.
 bool fits_shared_stack(const char* host, const char* path) {
     size_t hostLen = std::strlen(host);
     if (hostLen == 0 || hostLen > 253 || hostLen + std::strlen(path) > 380) return false;
@@ -126,7 +125,6 @@ int net_http_get(const char* host, const char* path, char* out_body, int max_bod
         if (port.empty() || port.find_first_not_of("0123456789") != std::string::npos) return -1;
     }
     if (!g_attached) return host_http_get(name, port, path, out_body, max_body);
-    if (port != "80") return -1; // the shared stack always uses port 80
     int n = bs_net_http_get(host, path, out_body, max_body);
     return n < 0 ? -1 : n;
 }

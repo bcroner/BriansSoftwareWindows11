@@ -125,6 +125,13 @@ void reply_udp(unsigned sport, unsigned dport, const std::vector<uint8_t>& data)
     put16(&f[36], dport);
     put16(&f[38], static_cast<unsigned>(8 + data.size()));
     std::copy(data.begin(), data.end(), f.begin() + 42);
+    const uint8_t from[4] = {10, 9, 8, static_cast<uint8_t>(sport == 53 ? 53 : 1)}, to[4] = {10, 9, 8, 7};
+    std::copy(from, from + 4, &f[26]);
+    std::copy(to, to + 4, &f[30]);
+    unsigned sum = 0; // IP header checksum
+    for (int i = 14; i < 34; i += 2) sum += static_cast<unsigned>(f[i] << 8 | f[i + 1]);
+    while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
+    put16(&f[24], ~sum & 0xFFFF);
     pending.push_back(f);
 }
 
@@ -197,7 +204,7 @@ static void test_network() {
     CHECK(bswin::net_http_get(host.c_str(), "/", body, sizeof(body)) == -1);
     CHECK(bswin::net_http_get("x", "/ HTTP/1.0\r\nEvil: 1", body, sizeof(body)) == -1);
 
-    bs_net_nic_ops_t nic{wire::send, wire::recv, wire::mac, nullptr};
+    bs_net_nic_ops_t nic{wire::send, wire::recv, wire::mac, nullptr, nullptr};
     bswin::net_bridge_attach(nic);
     CHECK(bs_net_get_config()->dhcp_bound && bs_net_get_config()->local_ip == 0x0A090807u);
     CHECK(bswin::net_nslookup("example.com", ip) && !std::strcmp(ip, "1.2.3.4"));
