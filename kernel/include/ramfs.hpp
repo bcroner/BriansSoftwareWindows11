@@ -2,28 +2,19 @@
 // Copyright (C) 2026 Brian Croner / Brians Software
 
 #pragma once
-#include <stdint.h>
-#include <stddef.h>
+#include "vfs.hpp"
 
 namespace BriansKernel {
 
-struct VfsNode {
-    char name[64];
-    bool isDirectory;
-    VfsNode* parent;
-    VfsNode* firstChild;
-    VfsNode* nextSibling;
-    uint8_t* data;
-    size_t size;
-    size_t capacity;
-};
-
+// Paths are relative to C:\ ("Users\Admin", "" for the root).
 void ramfs_init();
-VfsNode* ramfs_cwd();
-void ramfs_get_cwd_path(char* outBuf, size_t maxLen);
-VfsNode* ramfs_find_child(VfsNode* dir, const char* name);
-VfsNode* ramfs_mkdir(VfsNode* parent, const char* name);
-VfsNode* ramfs_write_file(VfsNode* parent, const char* name, const void* data, size_t len);
-bool ramfs_cd(const char* path);
+int  ramfs_stat(const char* path, DirEntry& out);
+int  ramfs_list(const char* dir, size_t index, DirEntry& out);
+int  ramfs_mkdir(const char* path);
+int  ramfs_delete(const char* path);
+int  ramfs_read(const char* path, void* buf, size_t len);
+int  ramfs_write(const char* path, const void* data, size_t len);
+// Adds a read-only file whose bytes stay where they are (GRUB modules).
+int  ramfs_add_static(const char* path, const void* data, size_t len);
 
 } // namespace BriansKernel

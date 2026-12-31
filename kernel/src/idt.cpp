@@ -2,71 +2,93 @@
 // Copyright (C) 2026 Brian Croner / Brians Software
 
 #include "idt.hpp"
+#include "compositor.hpp"
 #include "keyboard.hpp"
+#include "kutil.hpp"
 #include "mouse.hpp"
+#include "process.hpp"
 #include "scheduler.hpp"
+#include "terminal.hpp"
+#include "usermode.hpp"
 
-extern "C" {
-void isr_0();  void isr_1();  void isr_2();  void isr_3();
-void isr_4();  void isr_5();  void isr_6();  void isr_7();
-void isr_8();  void isr_9();  void isr_10(); void isr_11();
-void isr_12(); void isr_13(); void isr_14(); void isr_15();
-void isr_16(); void isr_17(); void isr_18(); void isr_19();
-void isr_20(); void isr_21(); void isr_22(); void isr_23();
-void isr_24(); void isr_25(); void isr_26(); void isr_27();
-void isr_28(); void isr_29(); void isr_30(); void isr_31();
-void irq_0();  void irq_1();  void irq_12();
-}
+extern "C" const uint64_t isr_table[49];
 
 namespace {
 
-alignas(16) BriansKernel::IDTEntry g_idt[256];
-BriansKernel::IDTPointer g_idtr;
+using namespace BriansKernel;
 
-inline void outb(uint16_t port, uint8_t val) {
-    asm volatile("outb %0, %1" : : "a"(val), "Nd"(port));
-}
+alignas(16) IDTEntry g_idt[256];
 
-inline void io_wait() {
-    outb(0x80, 0);
-}
-
-void pit_init_100hz() {
-    // 1193182 Hz / 100 Hz = 11931 (0x2E9B)
-    uint16_t divisor = 11931;
-    outb(0x43, 0x36);
-    outb(0x40, static_cast<uint8_t>(divisor & 0xFF));
-    outb(0x40, static_cast<uint8_t>((divisor >> 8) & 0xFF));
-}
+void io_wait() { outb(0x80, 0); }
 
 void pic_remap() {
     outb(0x20, 0x11); io_wait();
     outb(0xA0, 0x11); io_wait();
-
     outb(0x21, 0x20); io_wait();
     outb(0xA1, 0x28); io_wait();
-
     outb(0x21, 0x04); io_wait();
     outb(0xA1, 0x02); io_wait();
-
     outb(0x21, 0x01); io_wait();
     outb(0xA1, 0x01); io_wait();
-
-    // Unmask IRQ0 (Timer), IRQ1 (Keyboard), and IRQ2 (Cascade to Slave PIC) -> 0xF8
-    outb(0x21, 0xF8);
-    // Unmask IRQ12 (PS/2 Mouse = bit 4 on Slave PIC) -> 0xEF
-    outb(0xA1, 0xEF);
+    outb(0x21, 0xF8); // IRQ0 timer, IRQ1 keyboard, IRQ2 cascade
+    outb(0xA1, 0xEF); // IRQ12 mouse
 }
 
-void idt_set_gate(uint8_t num, void (*handler)(), uint8_t flags) {
-    uint64_t addr = reinterpret_cast<uint64_t>(handler);
-    g_idt[num].offsetLow  = addr & 0xFFFF;
-    g_idt[num].selector   = 0x08;
-    g_idt[num].ist        = 0;
-    g_idt[num].typeAttr   = flags;
-    g_idt[num].offsetMid  = (addr >> 16) & 0xFFFF;
-    g_idt[num].offsetHigh = (addr >> 32) & 0xFFFFFFFF;
-    g_idt[num].zero       = 0;
+bool irq_is_spurious(uint64_t vec) {
+    // A line that dropped before it was acknowledged shows up as IRQ 7 or 15
+    // with its in-service bit clear.
+    if (vec != 39 && vec != 47) return false;
+    uint16_t port = vec == 39 ? 0x20 : 0xA0;
+    outb(port, 0x0B);
+    if (inb(port) & 0x80) return false;
+    if (vec == 47) outb(0x20, 0x20);
+    return true;
+}
+
+void print_hex(const char* label, uint64_t v) {
+    char b[20] = "0x0000000000000000";
+    for (int i = 0; i < 16; ++i) b[2 + i] = "0123456789ABCDEF"[(v >> (60 - i * 4)) & 0xF];
+    console_print(label);
+    console_print(b);
+}
+
+[[noreturn]] void kernel_panic(const InterruptFrame* f, uint64_t cr2) {
+    console_print("\n[KERNEL PANIC] CPU exception");
+    print_hex(" vector=", f->intNo);
+    print_hex(" error=", f->errCode);
+    print_hex("\n  RIP=", f->rip);
+    print_hex(" CR2=", cr2);
+    print_hex("\n  RSP=", f->rsp);
+    console_print("\nThe system has been halted.\n");
+    compositor_flush_now();
+    for (;;) asm volatile("cli; hlt");
+}
+
+// A fault in Ring-3 ends that program and nothing else.
+void user_fault(const InterruptFrame* f, uint64_t cr2) {
+    uint32_t code = 0xC0000005; // STATUS_ACCESS_VIOLATION
+    const char* what = "access violation";
+    switch (f->intNo) {
+        case 0:  code = 0xC0000094; what = "integer divide by zero"; break;
+        case 1:  code = 0x80000004; what = "single step"; break;
+        case 3:  code = 0x80000003; what = "breakpoint"; break;
+        case 6:  code = 0xC000001D; what = "illegal instruction"; break;
+        case 16:
+        case 19: code = 0xC000008E; what = "floating point error"; break;
+        default: break;
+    }
+    TaskInfo info{};
+    for (size_t i = 0; scheduler_task_info(i, info); ++i) {
+        if (info.pid == task_current_pid()) break;
+    }
+    console_print("\n[");
+    console_print(info.name);
+    console_print("] stopped: ");
+    console_print(what);
+    print_hex(" at ", f->rip);
+    if (f->intNo == 14) print_hex(", address ", cr2);
+    console_print("\n");
+    task_exit(code);
 }
 
 } // namespace
@@ -74,78 +96,54 @@ void idt_set_gate(uint8_t num, void (*handler)(), uint8_t flags) {
 namespace BriansKernel {
 
 void idt_init() {
-    for (int i = 0; i < 256; ++i) {
-        g_idt[i] = IDTEntry{};
+    for (int i = 0; i < 49; ++i) {
+        uint64_t a = isr_table[i];
+        g_idt[i].offsetLow  = static_cast<uint16_t>(a);
+        g_idt[i].selector   = KERNEL_CS;
+        g_idt[i].ist        = i == 8 ? 1 : 0;
+        g_idt[i].typeAttr   = i == 3 ? 0xEE : 0x8E; // INT3 is legal from Ring-3
+        g_idt[i].offsetMid  = static_cast<uint16_t>(a >> 16);
+        g_idt[i].offsetHigh = static_cast<uint32_t>(a >> 32);
     }
-
-    void (*exceptions[32])() = {
-        isr_0,  isr_1,  isr_2,  isr_3,  isr_4,  isr_5,  isr_6,  isr_7,
-        isr_8,  isr_9,  isr_10, isr_11, isr_12, isr_13, isr_14, isr_15,
-        isr_16, isr_17, isr_18, isr_19, isr_20, isr_21, isr_22, isr_23,
-        isr_24, isr_25, isr_26, isr_27, isr_28, isr_29, isr_30, isr_31
-    };
-
-    for (uint8_t i = 0; i < 32; ++i) {
-        idt_set_gate(i, exceptions[i], 0x8E);
-    }
-
-    idt_set_gate(32, irq_0, 0x8E);
-    idt_set_gate(33, irq_1, 0x8E);
-    idt_set_gate(44, irq_12, 0x8E);
-
     pic_remap();
-    pit_init_100hz();
 
-    g_idtr.limit = sizeof(g_idt) - 1;
-    g_idtr.base  = reinterpret_cast<uint64_t>(&g_idt[0]);
+    uint16_t divisor = static_cast<uint16_t>(1193182 / TIMER_HZ);
+    outb(0x43, 0x36);
+    outb(0x40, static_cast<uint8_t>(divisor));
+    outb(0x40, static_cast<uint8_t>(divisor >> 8));
 
-    asm volatile("lidt %0" : : "m"(g_idtr));
-    asm volatile("sti");
+    IDTPointer idtr{ sizeof(g_idt) - 1, reinterpret_cast<uint64_t>(g_idt) };
+    asm volatile("lidt %0" : : "m"(idtr));
 }
 
 } // namespace BriansKernel
 
-void print_hex64(uint64_t val) {
-    const char* hex = "0123456789ABCDEF";
-    BriansKernel::console_print("0x");
-    for (int i = 60; i >= 0; i -= 4) {
-        BriansKernel::console_putchar(hex[(val >> i) & 0xF]);
-    }
-}
-
 extern "C" uint64_t interrupt_dispatch(BriansKernel::InterruptFrame* frame) {
-    uint64_t nextRsp = reinterpret_cast<uint64_t>(frame);
+    using namespace BriansKernel;
+    uint64_t rsp = reinterpret_cast<uint64_t>(frame);
+    bool fromUser = (frame->cs & 3) == 3;
 
-    if (frame->intNo == 32) {
-        BriansKernel::desktop_tick_timer();
-        outb(0x20, 0x20);
-        return scheduler_preempt_irq0(nextRsp);
-    } else if (frame->intNo == 33) {
-        BriansKernel::keyboard_handle_irq();
-    } else if (frame->intNo == 44) {
-        BriansKernel::mouse_handle_irq();
-    } else if (frame->intNo < 32) {
-        uint64_t cr2 = 0;
+    if (frame->intNo < 32) {
+        uint64_t cr2;
         asm volatile("mov %%cr2, %0" : "=r"(cr2));
-        BriansKernel::console_print("\n[KERNEL PANIC] CPU Exception Vec=");
-        print_hex64(frame->intNo);
-        BriansKernel::console_print(" Err=");
-        print_hex64(frame->errCode);
-        BriansKernel::console_print("\n  RIP=");
-        print_hex64(frame->rip);
-        BriansKernel::console_print(" CR2=");
-        print_hex64(cr2);
-        BriansKernel::console_putchar('\n');
-        while (true) {
-            asm volatile("cli; hlt");
-        }
+        if (!fromUser) kernel_panic(frame, cr2);
+        if (frame->intNo == 14 && !(frame->errCode & 1) && process_grow_stack(task_current_process(), cr2)) return rsp;
+        asm volatile("sti");
+        user_fault(frame, cr2);
+        return rsp;
     }
 
-    if (frame->intNo >= 32 && frame->intNo < 48) {
-        if (frame->intNo >= 40) {
-            outb(0xA0, 0x20);
-        }
-        outb(0x20, 0x20);
-    }
-    return nextRsp;
+    if (frame->intNo == 48) return scheduler_switch(rsp);
+    if (irq_is_spurious(frame->intNo)) return rsp;
+
+    if (frame->intNo == 32) scheduler_tick();
+    else if (frame->intNo == 33) keyboard_handle_irq();
+    else if (frame->intNo == 44) mouse_handle_irq();
+
+    if (frame->intNo >= 40) outb(0xA0, 0x20);
+    outb(0x20, 0x20);
+
+    if (fromUser) task_check_abort();
+    if (fromUser || scheduler_current_is_idle()) return scheduler_switch(rsp);
+    return rsp;
 }

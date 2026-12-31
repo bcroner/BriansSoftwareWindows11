@@ -1,63 +1,78 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Croner / Brians Software
 
-#include <stdint.h>
+// System Monitor (GUIAPP.EXE): live memory and uptime, driven by a window timer.
+#include <windows.h>
 
-extern "C" {
-__declspec(dllimport) void __stdcall WriteConsoleText(const char* text);
-__declspec(dllimport) uint64_t __stdcall GetSystemTicks();
-__declspec(dllimport) uint32_t __stdcall CreateUserWindow(const char* title, uint32_t width, uint32_t height);
-__declspec(dllimport) void __stdcall DrawWindowText(uint32_t hwnd, uint32_t x, uint32_t y, const char* text, uint32_t fgColor);
-__declspec(dllimport) void __stdcall FillWindowRect(uint32_t hwnd, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t color);
-__declspec(dllimport) void __stdcall SleepTicks(uint32_t ticks);
-[[noreturn]] __declspec(dllimport) void __stdcall ExitProcess(uint32_t exitCode);
+namespace {
+
+constexpr int W = 440, H = 190, POINTS = 100;
+int g_history[POINTS]; // memory in use, per mille
+int g_count = 0;
+
+void sample() {
+    MEMORYSTATUSEX m;
+    m.dwLength = sizeof(m);
+    if (!GlobalMemoryStatusEx(&m) || !m.ullTotalPhys) return;
+    if (g_count == POINTS) { for (int i = 1; i < POINTS; ++i) g_history[i - 1] = g_history[i]; --g_count; }
+    g_history[g_count++] = (int)((m.ullTotalPhys - m.ullAvailPhys) * 1000 / m.ullTotalPhys);
 }
 
-static void format_ticks(char* out, uint64_t ticks) {
-    const char* prefix = "Live Kernel Ticks: ";
-    size_t p = 0;
-    while (prefix[p] != '\0') { out[p] = prefix[p]; ++p; }
+void paint(HWND h) {
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(h, &ps);
+    char s[96];
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(56, 182, 255));
+    TextOutA(dc, 16, 12, "Ring-3 program, isolated address space", 38);
+    MEMORYSTATUSEX m;
+    m.dwLength = sizeof(m);
+    GlobalMemoryStatusEx(&m);
+    SetTextColor(dc, RGB(226, 232, 240));
+    int n = wsprintfA(s, "Memory in use: %u of %u MiB", (UINT)((m.ullTotalPhys - m.ullAvailPhys) >> 20), (UINT)(m.ullTotalPhys >> 20));
+    TextOutA(dc, 16, 36, s, n);
+    UINT up = (UINT)(GetTickCount64() / 1000);
+    n = wsprintfA(s, "Uptime: %u:%02u:%02u", up / 3600, up / 60 % 60, up % 60);
+    TextOutA(dc, 16, 56, s, n);
 
-    char tmp[24];
-    int idx = 0;
-    if (ticks == 0) {
-        out[p++] = '0';
-    } else {
-        while (ticks > 0 && idx < 23) {
-            tmp[idx++] = static_cast<char>('0' + (ticks % 10));
-            ticks /= 10;
-        }
-        while (idx > 0) out[p++] = tmp[--idx];
+    RECT box = { 16, 84, 16 + POINTS * 4, H - 14 };
+    HBRUSH back = CreateSolidBrush(RGB(30, 41, 59)), bar = CreateSolidBrush(RGB(46, 196, 182));
+    FillRect(dc, &box, back);
+    int height = box.bottom - box.top;
+    for (int i = 0; i < g_count; ++i) {
+        RECT b = { box.left + i * 4, box.bottom - 1 - g_history[i] * (height - 1) / 1000, box.left + i * 4 + 3, box.bottom };
+        FillRect(dc, &b, bar);
     }
-    out[p++] = ' ';
-    out[p++] = ' ';
-    out[p] = '\0';
+    DeleteObject(back);
+    DeleteObject(bar);
+    EndPaint(h, &ps);
 }
 
-extern "C" void mainCRTStartup() {
-    WriteConsoleText("\n[GUIAPP.EXE] Opening native Ring-3 compositor window...\n");
-
-    uint32_t hwnd = CreateUserWindow("GUIAPP.EXE - Ring-3 Win32 Monitor", 420, 210);
-    if (hwnd == 0) {
-        WriteConsoleText("[GUIAPP.EXE] Failed to create window.\n");
-        ExitProcess(1);
+LRESULT CALLBACK proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+    switch (m) {
+        case WM_CREATE: sample(); SetTimer(h, 1, 1000, nullptr); return 0;
+        case WM_TIMER: sample(); InvalidateRect(h, nullptr, TRUE); return 0;
+        case WM_PAINT: paint(h); return 0;
+        case WM_DESTROY: KillTimer(h, 1); PostQuitMessage(0); return 0;
+        default: return DefWindowProcA(h, m, wp, lp);
     }
+}
 
-    DrawWindowText(hwnd, 8, 8,  "Executing in Isolated CR3 (CPL=3)", 0xFF38B6FF);
-    DrawWindowText(hwnd, 8, 32, "PE32+ Binary Loaded from FAT32 D:\\", 0xFF94A3B8);
+} // namespace
 
-    // Animated progress bar & live PIT timer counter inside the Ring-3 window
-    for (uint32_t frame = 0; frame <= 10; ++frame) {
-        char tickStr[64];
-        format_ticks(tickStr, GetSystemTicks());
-        DrawWindowText(hwnd, 8, 64, tickStr, 0xFF2EC4B6);
-
-        FillWindowRect(hwnd, 8, 96, 360, 22, 0xFF1E293B);
-        FillWindowRect(hwnd, 10, 98, frame * 35 + 6, 18, 0xFF38B6FF);
-        SleepTicks(25); // 250ms per frame
-    }
-
-    DrawWindowText(hwnd, 8, 130, "Status: Render Complete (Exit 0)", 0xFFFBBF24);
-    WriteConsoleText("[GUIAPP.EXE] GUI render complete!\n");
-    ExitProcess(0);
+extern "C" void WinMainCRTStartup() {
+    WNDCLASSA wc = {};
+    wc.lpfnWndProc = proc;
+    wc.hInstance = GetModuleHandleA(nullptr);
+    wc.hCursor = LoadCursorA(nullptr, IDC_ARROW);
+    wc.hbrBackground = CreateSolidBrush(RGB(15, 23, 42));
+    wc.lpszClassName = "BriansMonitor";
+    RegisterClassA(&wc);
+    DWORD style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    RECT r = { 0, 0, W, H };
+    AdjustWindowRect(&r, style, FALSE);
+    if (!CreateWindowExA(0, "BriansMonitor", "System Monitor", style | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, nullptr, nullptr, wc.hInstance, nullptr)) ExitProcess(1);
+    MSG msg;
+    while (GetMessageA(&msg, nullptr, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageA(&msg); }
+    ExitProcess((UINT)msg.wParam);
 }

@@ -2,186 +2,209 @@
 // Copyright (C) 2026 Brian Croner / Brians Software
 
 #include "pmm.hpp"
+#include "multiboot2.hpp"
+#include "kutil.hpp"
+
+extern "C" uint8_t __kernel_end[];
 
 namespace {
 
 constexpr size_t PAGE_SIZE = 4096;
-constexpr size_t MAX_PAGES = 131072; // Covers up to 512 MiB (131072 * 4 KiB)
-uint8_t g_pageBitmap[MAX_PAGES / 8];
+constexpr size_t MAX_PAGES = 1048576; // the 4 GiB covered by the identity map
+constexpr size_t LOW_RESERVED_PAGES = 4096; // first 16 MiB: firmware, VGA, kernel image
 
+uint8_t  g_pageBitmap[MAX_PAGES / 8]; // 1 = in use
 uint64_t g_totalBytes = 0;
-uint64_t g_freeBytes = 0;
+uint64_t g_freePages = 0;
+size_t   g_topPage = 0;
+size_t   g_searchHint = 0;
 
-struct [[gnu::packed]] MB2TagHeader {
-    uint32_t type;
-    uint32_t size;
-};
+bool page_used(size_t p) { return (g_pageBitmap[p / 8] >> (p % 8)) & 1U; }
 
-struct [[gnu::packed]] MB2MmapTag {
-    uint32_t type;
-    uint32_t size;
-    uint32_t entry_size;
-    uint32_t entry_version;
-};
-
-struct [[gnu::packed]] MB2MmapEntry {
-    uint64_t base_addr;
-    uint64_t length;
-    uint32_t type; // 1 = Available RAM
-    uint32_t reserved;
-};
-
-inline void bitmap_set(size_t pageIdx) {
-    if (pageIdx < MAX_PAGES) g_pageBitmap[pageIdx / 8] |= (1U << (pageIdx % 8));
+void page_reserve(size_t p) {
+    if (p < MAX_PAGES && !page_used(p)) {
+        g_pageBitmap[p / 8] = static_cast<uint8_t>(g_pageBitmap[p / 8] | (1U << (p % 8)));
+        --g_freePages;
+    }
 }
 
-inline void bitmap_clear(size_t pageIdx) {
-    if (pageIdx < MAX_PAGES) g_pageBitmap[pageIdx / 8] &= ~(1U << (pageIdx % 8));
+void page_release(size_t p) {
+    if (p < MAX_PAGES && page_used(p)) {
+        g_pageBitmap[p / 8] = static_cast<uint8_t>(g_pageBitmap[p / 8] & ~(1U << (p % 8)));
+        ++g_freePages;
+    }
 }
 
-inline bool bitmap_test(size_t pageIdx) {
-    if (pageIdx >= MAX_PAGES) return true;
-    return (g_pageBitmap[pageIdx / 8] & (1U << (pageIdx % 8))) != 0;
+void reserve_range(uint64_t start, uint64_t end) {
+    for (uint64_t p = start / PAGE_SIZE; p < (end + PAGE_SIZE - 1) / PAGE_SIZE && p < MAX_PAGES; ++p) {
+        page_reserve(static_cast<size_t>(p));
+    }
 }
 
-// Bump + Block-Header Kernel Heap backed by PMM pages
-struct HeapBlock {
-    size_t size;
-    bool free;
+struct alignas(16) HeapBlock {
+    size_t     size; // payload bytes
     HeapBlock* next;
+    uint64_t   state; // HEAP_USED or HEAP_FREE; anything else is corruption
 };
+
+constexpr uint64_t HEAP_USED = 0x4252494E55534544ULL;
+constexpr uint64_t HEAP_FREE = 0x4252494E46524545ULL;
+constexpr size_t   HEAP_CHUNK_PAGES = 256; // grow by at least 1 MiB
 
 HeapBlock* g_heapHead = nullptr;
-size_t g_heapAllocatedBytes = 0;
+size_t     g_heapAllocated = 0;
+size_t     g_heapReserved = 0;
+
+HeapBlock* block_end(HeapBlock* b) {
+    return reinterpret_cast<HeapBlock*>(reinterpret_cast<uint8_t*>(b + 1) + b->size);
+}
+
+void merge_following(HeapBlock* b) {
+    while (b->next && b->next->state == HEAP_FREE && block_end(b) == b->next) {
+        b->size += sizeof(HeapBlock) + b->next->size;
+        b->next = b->next->next;
+    }
+}
+
+bool heap_grow(size_t need) {
+    size_t pages = (need + sizeof(HeapBlock) + PAGE_SIZE - 1) / PAGE_SIZE;
+    if (pages < HEAP_CHUNK_PAGES) pages = HEAP_CHUNK_PAGES;
+    auto* b = static_cast<HeapBlock*>(BriansKernel::pmm_alloc_pages(pages));
+    if (!b) return false;
+    b->size = pages * PAGE_SIZE - sizeof(HeapBlock);
+    b->state = HEAP_FREE;
+    b->next = nullptr;
+    g_heapReserved += pages * PAGE_SIZE;
+
+    // Keep the list address-ordered so neighbours can merge.
+    if (!g_heapHead || b < g_heapHead) {
+        b->next = g_heapHead;
+        g_heapHead = b;
+        merge_following(b);
+        return true;
+    }
+    HeapBlock* prev = g_heapHead;
+    while (prev->next && prev->next < b) prev = prev->next;
+    b->next = prev->next;
+    prev->next = b;
+    merge_following(b);
+    if (prev->state == HEAP_FREE) merge_following(prev);
+    return true;
+}
 
 } // namespace
 
 namespace BriansKernel {
 
 void pmm_init(uint64_t mb2_addr) {
-    // Mark all pages reserved by default
-    for (size_t i = 0; i < sizeof(g_pageBitmap); ++i) {
-        g_pageBitmap[i] = 0xFF;
-    }
-    g_totalBytes = 0;
-    g_freeBytes = 0;
-
+    memset(g_pageBitmap, 0xFF, sizeof(g_pageBitmap));
     if (mb2_addr == 0) return;
 
-    uint32_t totalSize = *reinterpret_cast<const uint32_t*>(mb2_addr);
-    uint64_t ptr = mb2_addr + 8;
-    uint64_t end = mb2_addr + totalSize;
-
-    while (ptr < end) {
-        const auto* tag = reinterpret_cast<const MB2TagHeader*>(ptr);
-        if (tag->type == 0) break;
-
-        if (tag->type == 6 && tag->size >= sizeof(MB2MmapTag)) { // Memory map tag
-            const auto* mmapTag = reinterpret_cast<const MB2MmapTag*>(ptr);
-            uint64_t entryPtr = ptr + sizeof(MB2MmapTag);
-            uint64_t tagEnd = ptr + mmapTag->size;
-
-            while (entryPtr + mmapTag->entry_size <= tagEnd) {
-                const auto* entry = reinterpret_cast<const MB2MmapEntry*>(entryPtr);
-                if (entry->type == 1) {
-                    g_totalBytes += entry->length;
-                    uint64_t startPage = (entry->base_addr + PAGE_SIZE - 1) / PAGE_SIZE;
-                    uint64_t endPage = (entry->base_addr + entry->length) / PAGE_SIZE;
-                    for (uint64_t p = startPage; p < endPage && p < MAX_PAGES; ++p) {
-                        bitmap_clear(static_cast<size_t>(p));
-                        g_freeBytes += PAGE_SIZE;
-                    }
-                }
-                entryPtr += mmapTag->entry_size;
+    if (const MB2Tag* tag = mb2_find_tag(mb2_addr, MB2_TAG_MMAP)) {
+        const auto* mmap = reinterpret_cast<const MB2MmapTag*>(tag);
+        uint64_t entry = reinterpret_cast<uint64_t>(mmap + 1);
+        uint64_t end = reinterpret_cast<uint64_t>(tag) + tag->size;
+        for (; entry + sizeof(MB2MmapEntry) <= end; entry += mmap->entrySize) {
+            const auto* e = reinterpret_cast<const MB2MmapEntry*>(entry);
+            if (e->type != 1) continue;
+            g_totalBytes += e->length;
+            uint64_t first = (e->base + PAGE_SIZE - 1) / PAGE_SIZE;
+            uint64_t last = (e->base + e->length) / PAGE_SIZE;
+            for (uint64_t p = first; p < last && p < MAX_PAGES; ++p) {
+                page_release(static_cast<size_t>(p));
+                if (p >= g_topPage) g_topPage = static_cast<size_t>(p) + 1;
             }
         }
-
-        ptr += (tag->size + 7) & ~7U;
     }
 
-    // Reserve first 16 MiB (0x00000000 - 0x01000000) for BIOS, VGA, Kernel ELF & Multiboot2 structures
-    for (size_t p = 0; p < 4096 && p < MAX_PAGES; ++p) {
-        if (!bitmap_test(p)) {
-            bitmap_set(p);
-            if (g_freeBytes >= PAGE_SIZE) g_freeBytes -= PAGE_SIZE;
-        }
+    // Keep the kernel, the boot information and every GRUB module out of the pool.
+    reserve_range(0, LOW_RESERVED_PAGES * PAGE_SIZE);
+    reserve_range(0x100000, reinterpret_cast<uint64_t>(__kernel_end));
+    reserve_range(mb2_addr, mb2_addr + mb2_total_size(mb2_addr));
+    for (const MB2Tag* t = mb2_find_tag(mb2_addr, MB2_TAG_MODULE); t; t = mb2_next_tag(mb2_addr, t, MB2_TAG_MODULE)) {
+        const auto* m = reinterpret_cast<const MB2ModuleTag*>(t);
+        reserve_range(m->start, m->end);
     }
-
-    // Seed initial 64 KiB (16 pages) contiguous kernel heap
-    void* heapBase = pmm_alloc_page();
-    for (int i = 1; i < 16; ++i) {
-        (void)pmm_alloc_page();
-    }
-    if (heapBase) {
-        g_heapHead = reinterpret_cast<HeapBlock*>(heapBase);
-        g_heapHead->size = (16 * PAGE_SIZE) - sizeof(HeapBlock);
-        g_heapHead->free = true;
-        g_heapHead->next = nullptr;
-    }
+    g_searchHint = LOW_RESERVED_PAGES;
 }
 
-void* pmm_alloc_page() {
-    for (size_t p = 4096; p < MAX_PAGES; ++p) {
-        if (!bitmap_test(p)) {
-            bitmap_set(p);
-            if (g_freeBytes >= PAGE_SIZE) g_freeBytes -= PAGE_SIZE;
-            return reinterpret_cast<void*>(p * PAGE_SIZE);
+void* pmm_alloc_pages(size_t count) {
+    if (count == 0 || count > g_freePages) return nullptr;
+    for (int pass = 0; pass < 2; ++pass) {
+        size_t run = 0;
+        for (size_t p = pass == 0 ? g_searchHint : LOW_RESERVED_PAGES; p < g_topPage; ++p) {
+            run = page_used(p) ? 0 : run + 1;
+            if (run == count) {
+                size_t first = p + 1 - count;
+                for (size_t i = 0; i < count; ++i) page_reserve(first + i);
+                g_searchHint = p + 1;
+                return reinterpret_cast<void*>(first * PAGE_SIZE);
+            }
         }
     }
     return nullptr;
 }
 
+void* pmm_alloc_page() { return pmm_alloc_pages(1); }
+
 void pmm_free_page(void* physAddr) {
-    uint64_t addr = reinterpret_cast<uint64_t>(physAddr);
-    size_t p = static_cast<size_t>(addr / PAGE_SIZE);
-    if (p >= 4096 && p < MAX_PAGES && bitmap_test(p)) {
-        bitmap_clear(p);
-        g_freeBytes += PAGE_SIZE;
-    }
+    size_t p = reinterpret_cast<uint64_t>(physAddr) / PAGE_SIZE;
+    if (p < LOW_RESERVED_PAGES) return;
+    page_release(p);
+    if (p < g_searchHint) g_searchHint = p;
+}
+
+void pmm_free_pages(void* physAddr, size_t count) {
+    for (size_t i = 0; i < count; ++i) pmm_free_page(static_cast<uint8_t*>(physAddr) + i * PAGE_SIZE);
 }
 
 MemoryStats pmm_get_stats() {
     MemoryStats st{};
     st.totalBytes = g_totalBytes;
-    st.freeBytes = g_freeBytes;
-    st.usedBytes = (g_totalBytes >= g_freeBytes) ? (g_totalBytes - g_freeBytes) : 0;
-    st.heapAllocatedBytes = g_heapAllocatedBytes;
+    st.freeBytes = g_freePages * PAGE_SIZE;
+    st.usedBytes = st.totalBytes > st.freeBytes ? st.totalBytes - st.freeBytes : 0;
+    st.heapAllocatedBytes = g_heapAllocated;
+    st.heapReservedBytes = g_heapReserved;
     return st;
 }
 
 void* kmalloc(size_t size) {
-    if (size == 0 || !g_heapHead) return nullptr;
-    size = (size + 15) & ~static_cast<size_t>(15); // 16-byte align
-
-    HeapBlock* curr = g_heapHead;
-    while (curr) {
-        if (curr->free && curr->size >= size) {
-            if (curr->size > size + sizeof(HeapBlock) + 32) {
-                auto* split = reinterpret_cast<HeapBlock*>(
-                    reinterpret_cast<uint8_t*>(curr) + sizeof(HeapBlock) + size);
-                split->size = curr->size - size - sizeof(HeapBlock);
-                split->free = true;
-                split->next = curr->next;
-                curr->size = size;
-                curr->next = split;
+    if (size == 0 || size > (1ULL << 30)) return nullptr;
+    size = (size + 15) & ~static_cast<size_t>(15);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        for (HeapBlock* b = g_heapHead; b; b = b->next) {
+            if (b->state != HEAP_FREE || b->size < size) continue;
+            if (b->size >= size + sizeof(HeapBlock) + 32) {
+                auto* rest = reinterpret_cast<HeapBlock*>(reinterpret_cast<uint8_t*>(b + 1) + size);
+                rest->size = b->size - size - sizeof(HeapBlock);
+                rest->state = HEAP_FREE;
+                rest->next = b->next;
+                b->size = size;
+                b->next = rest;
             }
-            curr->free = false;
-            g_heapAllocatedBytes += curr->size;
-            return reinterpret_cast<uint8_t*>(curr) + sizeof(HeapBlock);
+            b->state = HEAP_USED;
+            g_heapAllocated += b->size;
+            return b + 1;
         }
-        curr = curr->next;
+        if (!heap_grow(size)) return nullptr;
     }
     return nullptr;
 }
 
 void kfree(void* ptr) {
     if (!ptr) return;
-    auto* block = reinterpret_cast<HeapBlock*>(
-        reinterpret_cast<uint8_t*>(ptr) - sizeof(HeapBlock));
-    if (!block->free) {
-        block->free = true;
-        if (g_heapAllocatedBytes >= block->size) {
-            g_heapAllocatedBytes -= block->size;
+    HeapBlock* b = static_cast<HeapBlock*>(ptr) - 1;
+    if (b->state != HEAP_USED) {
+        serial_print("[HEAP] Ignored invalid or double free.\n");
+        return;
+    }
+    b->state = HEAP_FREE;
+    g_heapAllocated -= b->size;
+    merge_following(b);
+    for (HeapBlock* p = g_heapHead; p && p < b; p = p->next) {
+        if (p->next == b) {
+            if (p->state == HEAP_FREE) merge_following(p);
+            break;
         }
     }
 }

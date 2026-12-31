@@ -2,15 +2,27 @@
 // Copyright (C) 2026 Brian Croner / Brians Software
 
 #pragma once
-#include <stdint.h>
-#include <stddef.h>
+#include "vfs.hpp"
 
 namespace BriansKernel {
 
-bool fat32_mount_or_format();
-void fat32_list_root();
-bool fat32_write_file_83(const char* name83, const uint8_t* data, uint32_t size);
-bool fat32_read_file_83(const char* name83, uint8_t* outBuf, uint32_t maxBuf, uint32_t* outSize);
-bool fat32_exec_file_83(const char* name83);
+enum class Fat32State { NoDisk, Mounted, Blank, Foreign };
+
+// Mounts the FAT32 volume on the primary ATA disk (whole disk or an MBR
+// partition). Nothing is ever formatted automatically: only `format D: /yes`
+// writes a new file system.
+Fat32State fat32_mount();
+Fat32State fat32_state();
+bool       fat32_format();
+bool       fat32_is_mounted();
+void       fat32_usage(uint64_t& totalBytes, uint64_t& freeBytes);
+
+// Paths are relative to D:\. Long names are read; new names must fit 8.3.
+int fat32_stat(const char* path, DirEntry& out);
+int fat32_list(const char* dir, size_t index, DirEntry& out);
+int fat32_mkdir(const char* path);
+int fat32_delete(const char* path);
+int fat32_read(const char* path, void* buf, size_t len);
+int fat32_write(const char* path, const void* data, size_t len);
 
 } // namespace BriansKernel

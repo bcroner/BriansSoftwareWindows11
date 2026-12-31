@@ -30,4 +30,13 @@ SECTIONS
         *(COMMON)
         *(.bss*)
     }
+
+    __kernel_end = .;
+
+    /DISCARD/ :
+    {
+        *(.comment)
+        *(.note*)
+        *(.eh_frame*)
+    }
 }

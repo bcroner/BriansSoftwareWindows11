@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Croner / Brians Software
 
+#include <stddef.h>
 #include <stdint.h>
 
 extern "C" {
@@ -34,7 +35,7 @@ static void append_u64(char* dst, size_t& pos, uint64_t val) {
 extern "C" void mainCRTStartup() {
     WriteConsoleText("\n====================================================\n");
     WriteConsoleText("  [SYSINFO.EXE] Real Clang/LLD PE32+ x86_64 Binary!\n");
-    WriteConsoleText("  Loaded from FAT32 disk.img -> Ring-3 CPL=3 CR3\n");
+    WriteConsoleText("  Running in Ring-3 with its own CR3\n");
     WriteConsoleText("====================================================\n");
 
     uint64_t ticks = GetSystemTicks();

@@ -2,30 +2,27 @@
 // Copyright (C) 2026 Brian Croner / Brians Software
 
 #pragma once
+#include "brians_abi.hpp"
 #include "framebuffer.hpp"
-#include <stdint.h>
 
 namespace BriansKernel {
 
-enum class WindowId : uint32_t {
-    Terminal = 0,
-    Explorer = 1
-};
-
 void compositor_init(const FramebufferInfo& fb);
-void compositor_render_all();
-void compositor_open_window(WindowId id);
-void compositor_toggle_minimize(WindowId id);
-void compositor_on_mouse_down(uint32_t x, uint32_t y);
-void compositor_on_mouse_move(uint32_t x, uint32_t y, bool leftDown);
-void compositor_on_mouse_up();
+[[noreturn]] void desktop_task(); // owns input, drawing and the taskbar
+void compositor_wake();           // safe from interrupt context
+void compositor_invalidate_terminal();
+void compositor_flush_now();      // used by the panic screen
 
-bool compositor_is_terminal_visible();
-void compositor_get_terminal_rect(uint32_t& outX, uint32_t& outY, uint32_t& outW, uint32_t& outH);
-
-// User-Mode Ring-3 GUI Window Syscall API
-uint32_t compositor_create_user_window(const char* title, uint32_t width, uint32_t height);
-void     compositor_draw_user_text(uint32_t hwnd, uint32_t x, uint32_t y, const char* text, uint32_t fgColor);
-void     compositor_fill_user_rect(uint32_t hwnd, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t color);
+// Program windows. A window belongs to the process that created it.
+uint32_t compositor_create_window(uint32_t pid, const char* title, int x, int y, int w, int h);
+bool compositor_destroy_window(uint32_t pid, uint32_t hwnd);
+void compositor_close_windows_of(uint32_t pid);
+bool compositor_draw(uint32_t pid, uint32_t hwnd, const BriansAbi::DrawOp& op); // op.data must be a checked pointer
+bool compositor_poll(uint32_t pid, BriansAbi::WinMsg& out);
+bool compositor_window_info(uint32_t pid, uint32_t hwnd, BriansAbi::WinInfo& out);
+bool compositor_set_title(uint32_t pid, uint32_t hwnd, const char* title);
+bool compositor_show(uint32_t pid, uint32_t hwnd, bool visible);
+bool compositor_invalidate(uint32_t pid, uint32_t hwnd); // queues WM_PAINT
+bool compositor_move(uint32_t pid, uint32_t hwnd, int x, int y);
 
 } // namespace BriansKernel

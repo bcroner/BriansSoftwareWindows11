@@ -1,12 +1,12 @@
-// SPDX-License-Identifier: AGPL-3.0-or-later
-// Copyright (C) 2026 Brian Croner / Brians Software
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 Brian Croner / Brians Software */
 
-.section .text
+.section .text, "ax"
 .code64
 .extern interrupt_dispatch
 
 .macro ISR_NOERR num
-.global isr_\num
+.balign 16
 isr_\num:
     push $0
     push $\num
@@ -14,20 +14,11 @@ isr_\num:
 .endm
 
 .macro ISR_ERR num
-.global isr_\num
+.balign 16
 isr_\num:
     push $\num
     jmp isr_common_stub
-.endm
-
-.macro IRQ_STUB irq_num, vec_num
-.global irq_\irq_num
-irq_\irq_num:
-    push $0
-    push $\vec_num
-    jmp isr_common_stub
-.endm
-
+.endm    /* CPU exceptions */
 ISR_NOERR 0
 ISR_NOERR 1
 ISR_NOERR 2
@@ -60,9 +51,24 @@ ISR_NOERR 28
 ISR_ERR   29
 ISR_ERR   30
 ISR_NOERR 31
-
-IRQ_STUB 0, 32
-IRQ_STUB 1, 33
+/* Hardware interrupts 32-47, then 48: the kernel's own "switch task" trap */
+ISR_NOERR 32
+ISR_NOERR 33
+ISR_NOERR 34
+ISR_NOERR 35
+ISR_NOERR 36
+ISR_NOERR 37
+ISR_NOERR 38
+ISR_NOERR 39
+ISR_NOERR 40
+ISR_NOERR 41
+ISR_NOERR 42
+ISR_NOERR 43
+ISR_NOERR 44
+ISR_NOERR 45
+ISR_NOERR 46
+ISR_NOERR 47
+ISR_NOERR 48
 
 isr_common_stub:
     push %rax
@@ -81,7 +87,10 @@ isr_common_stub:
     push %r14
     push %r15
 
+    cld
     mov %rsp, %rdi
+    mov %rsp, %rbx
+    and $-16, %rsp
     call interrupt_dispatch
     mov %rax, %rsp
 
@@ -104,4 +113,18 @@ isr_common_stub:
     add $16, %rsp
     iretq
 
-IRQ_STUB 12, 44
+.section .rodata, "a"
+.balign 8
+.global isr_table
+isr_table:
+.macro ISR_PTR num
+    .quad isr_\num
+.endm
+.altmacro
+.set i, 0
+.rept 49
+    ISR_PTR %i
+    .set i, i + 1
+.endr
+
+.section .note.GNU-stack, "", @progbits

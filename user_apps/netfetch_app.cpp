@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Croner / Brians Software
 
+#include <stddef.h>
 #include <stdint.h>
 
 extern "C" {
@@ -35,12 +36,6 @@ static void append_u32(char* dst, size_t& pos, uint32_t val) {
     }
 }
 
-extern "C" void* memset(void* dst, int val, size_t len) {
-    auto* p = static_cast<uint8_t*>(dst);
-    for (size_t i = 0; i < len; ++i) p[i] = static_cast<uint8_t>(val);
-    return dst;
-}
-
 extern "C" void mainCRTStartup() {
     WriteConsoleText("\n[NETFETCH.EXE] Ring-3 User-Mode Network + FAT32 App\n");
     WriteConsoleText("[NETFETCH.EXE] Calling SYSCALL #5 DnsLookupHost(\"example.com\")...\n");
@@ -58,12 +53,15 @@ extern "C" void mainCRTStartup() {
         }
         append_str(logBuf, pos, "\n");
     } else {
-        append_str(logBuf, pos, "NETFETCH.EXE DNS lookup fallback (NIC offline/timeout)\n");
+        append_str(logBuf, pos, "NETFETCH.EXE could not resolve example.com (offline or timed out)\n");
     }
     logBuf[pos] = '\0';
 
     WriteConsoleText("[NETFETCH.EXE] Writing result to FAT32 NETLOG.TXT via SYSCALL #4...\n");
-    WriteFat32File("NETLOG.TXT", logBuf, static_cast<uint32_t>(pos));
+    if (!WriteFat32File("NETLOG.TXT", logBuf, static_cast<uint32_t>(pos))) {
+        WriteConsoleText("[NETFETCH.EXE] Drive D: is not available.\n");
+        ExitProcess(1);
+    }
 
     char verifyBuf[256] = {};
     uint32_t readBytes = ReadFat32File("NETLOG.TXT", verifyBuf, 250);
@@ -73,5 +71,5 @@ extern "C" void mainCRTStartup() {
         WriteConsoleText(verifyBuf);
     }
 
-    ExitProcess(0);
+    ExitProcess(ok ? 0 : 2);
 }

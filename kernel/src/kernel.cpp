@@ -1,98 +1,73 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Croner / Brians Software
 
+#include "ata.hpp"
+#include "compositor.hpp"
+#include "fat32.hpp"
+#include "framebuffer.hpp"
 #include "idt.hpp"
 #include "keyboard.hpp"
+#include "kutil.hpp"
 #include "mouse.hpp"
-#include "pmm.hpp"
-#include "vmm.hpp"
-#include "vmm.hpp"
-#include "ramfs.hpp"
-#include "pe_exec.hpp"
-#include "scheduler.hpp"
-#include "usermode.hpp"
-#include "ata.hpp"
-#include "fat32.hpp"
+#include "multiboot2.hpp"
 #include "net.hpp"
-#include "compositor.hpp"
-#include "framebuffer.hpp"
-#include <stdint.h>
-#include <stddef.h>
+#include "pmm.hpp"
+#include "ramfs.hpp"
+#include "scheduler.hpp"
+#include "shell.hpp"
+#include "terminal.hpp"
+#include "usermode.hpp"
+#include "vmm.hpp"
 
 namespace {
 
-constexpr uint16_t COM1_PORT = 0x3F8;
+using namespace BriansKernel;
 
-inline void outb(uint16_t port, uint8_t val) {
-    asm volatile("outb %0, %1" : : "a"(val), "Nd"(port));
-}
-
-inline uint8_t inb(uint16_t port) {
-    uint8_t ret;
-    asm volatile("inb %1, %0" : "=a"(ret) : "Nd"(port));
-    return ret;
-}
-
-void serial_init() {
-    outb(COM1_PORT + 1, 0x00);
-    outb(COM1_PORT + 3, 0x80);
-    outb(COM1_PORT + 0, 0x03);
-    outb(COM1_PORT + 1, 0x00);
-    outb(COM1_PORT + 3, 0x03);
-    outb(COM1_PORT + 2, 0xC7);
-    outb(COM1_PORT + 4, 0x0B);
-}
-
-void serial_putc(char c) {
-    while ((inb(COM1_PORT + 5) & 0x20) == 0) {}
-    outb(COM1_PORT, static_cast<uint8_t>(c));
-}
-
-void serial_print(const char* str) {
-    for (size_t i = 0; str[i] != '\0'; ++i) {
-        if (str[i] == '\n') serial_putc('\r');
-        serial_putc(str[i]);
+// GRUB loads the system DLLs and programs next to the kernel; each module's
+// command line is its path on drive C:.
+void install_boot_modules(uint64_t info) {
+    int count = 0;
+    for (const MB2Tag* t = mb2_find_tag(info, MB2_TAG_MODULE); t; t = mb2_next_tag(info, t, MB2_TAG_MODULE)) {
+        const auto* m = reinterpret_cast<const MB2ModuleTag*>(t);
+        char path[VFS_MAX_PATH]; // GRUB escapes backslashes, so paths arrive with slashes
+        str_copy(path, m->name, sizeof(path));
+        for (char* c = path; *c; ++c) if (*c == '/') *c = '\\';
+        if (ramfs_add_static(path, reinterpret_cast<const void*>(static_cast<uint64_t>(m->start)), m->end - m->start) == 0) ++count;
+        else { serial_print("[BOOT] Could not install module "); serial_print(m->name); serial_print("\n"); }
     }
+    serial_print(count ? "[BOOT] System files installed on C:.\n" : "[BOOT] No system files were supplied.\n");
 }
 
 } // namespace
 
-extern "C" void kmain(uint32_t multiboot_magic, uint64_t multiboot_info_addr) {
+extern "C" [[noreturn]] void kmain(uint64_t magic, uint64_t info) {
     serial_init();
-    serial_print("\n[BOOT] BriansSoftwareWindows11 Pro x86_64 Kernel Starting...\n");
-
-    if (multiboot_magic == 0x36D76289) {
-        serial_print("[BOOT] Multiboot2 handshake verified (0x36D76289).\n");
+    serial_print("\n[BOOT] BriansSoftwareWindows11 Pro x86_64 kernel starting...\n");
+    if (magic != 0x36D76289) {
+        serial_print("[BOOT] Not started by a Multiboot2 loader. Halted.\n");
+        for (;;) asm volatile("cli; hlt");
     }
 
-    BriansKernel::pmm_init(multiboot_info_addr);
-    BriansKernel::vmm_init();
-    BriansKernel::vmm_init();
-    BriansKernel::usermode_init();
-    BriansKernel::ramfs_init();
-    BriansKernel::pe_install_sample_exe();
-    BriansKernel::scheduler_init();
-    if (BriansKernel::net_init()) { serial_print("[NET]  Intel E1000 NIC initialized.\n"); }
+    vmm_init();
+    pmm_init(info);
+    usermode_init();
+    idt_init(); // interrupts stay disabled until everything below is ready
+    ramfs_init();
+    install_boot_modules(info);
 
-    if (BriansKernel::ata_init() && BriansKernel::fat32_mount_or_format()) {
-        serial_print("[DISK] FAT32 Volume mounted on Primary ATA Master.\n");
-    }
+    console_clear();
+    FramebufferInfo fb = fb_init_from_multiboot2(info);
+    serial_print(fb.available ? "[GFX]  Framebuffer ready.\n" : "[GFX]  No usable framebuffer; serial console only.\n");
+    if (net_init()) serial_print("[NET]  Intel E1000 ready.\n");
+    if (ata_init() && fat32_mount() == Fat32State::Mounted) serial_print("[DISK] FAT32 volume mounted as D:.\n");
+    keyboard_init();
+    mouse_init();
+    compositor_init(fb);
 
-    BriansKernel::FramebufferInfo fb = BriansKernel::fb_init_from_multiboot2(multiboot_info_addr);
-    if (fb.available) {
-        serial_print("[GFX]  1280x720x32bpp Multi-Window Compositor active!\n");
-        BriansKernel::compositor_init(fb);
-        BriansKernel::compositor_render_all();
-    }
+    scheduler_init();
+    scheduler_spawn_kernel("desktop", desktop_task);
+    scheduler_spawn_kernel("shell", shell_task);
+    serial_print("[INIT] Desktop and shell started.\n");
 
-    BriansKernel::idt_init();
-    BriansKernel::keyboard_init(fb);
-    BriansKernel::mouse_init(fb);
-
-    serial_print("[INIT] Ring-3 PE32+, FAT32, and Multi-Window Desktop active.\n");
-
-    while (true) {
-        BriansKernel::scheduler_yield();
-        asm volatile("hlt");
-    }
+    for (;;) asm volatile("sti; hlt"); // this context is now the idle task
 }

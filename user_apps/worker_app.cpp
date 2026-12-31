@@ -11,7 +11,7 @@ __declspec(dllimport) void __stdcall WriteConsoleText(const char* text);
 extern "C" void mainCRTStartup() {
     WriteConsoleText("\n[WORKER.EXE PID Ring-3] Started preemptive background execution!\n");
     for (int step = 1; step <= 3; ++step) {
-        for (volatile uint64_t spin = 0; spin < 12000000ULL; ++spin) {
+        for (volatile uint64_t spin = 0; spin < 12000000ULL; spin = spin + 1) {
             asm volatile("pause");
         }
         if (step == 1) WriteConsoleText("[WORKER.EXE] Checkpoint 1/3 (preempted by IRQ0 PIT!)\n");

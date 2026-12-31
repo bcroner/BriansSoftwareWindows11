@@ -3,142 +3,110 @@
 
 #include "framebuffer.hpp"
 #include "font8x16.hpp"
-
-namespace {
-
-struct [[gnu::packed]] MB2TagHeader {
-    uint32_t type;
-    uint32_t size;
-};
-
-struct [[gnu::packed]] MB2TagFramebuffer {
-    uint32_t type;
-    uint32_t size;
-    uint64_t addr;
-    uint32_t pitch;
-    uint32_t width;
-    uint32_t height;
-    uint8_t  bpp;
-    uint8_t  fb_type;
-    uint16_t reserved;
-};
-
-inline void put_pixel(const BriansKernel::FramebufferInfo& fb, uint32_t x, uint32_t y, uint32_t argb) {
-    if (x >= fb.width || y >= fb.height) return;
-    volatile uint32_t* row = reinterpret_cast<volatile uint32_t*>(fb.addr + static_cast<uint64_t>(y) * fb.pitch);
-    row[x] = argb;
-}
-
-} // namespace
+#include "kutil.hpp"
+#include "multiboot2.hpp"
+#include "vmm.hpp"
 
 namespace BriansKernel {
 
-void fb_fill_rect(const FramebufferInfo& fb, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t argb) {
-    for (uint32_t dy = 0; dy < h; ++dy) {
-        for (uint32_t dx = 0; dx < w; ++dx) {
-            put_pixel(fb, x + dx, y + dy, argb);
+void Canvas::fill(Rect r, uint32_t color) {
+    r = r.intersect(clip);
+    if (r.empty()) return;
+    for (int y = r.y; y < r.y + r.h; ++y) {
+        void* d = pix + static_cast<size_t>(y) * static_cast<size_t>(w) + r.x;
+        size_t n = static_cast<size_t>(r.w);
+        asm volatile("rep stosl" : "+D"(d), "+c"(n) : "a"(color) : "memory");
+    }
+}
+
+void Canvas::frame(Rect r, uint32_t color) {
+    fill({ r.x, r.y, r.w, 1 }, color);
+    fill({ r.x, r.y + r.h - 1, r.w, 1 }, color);
+    fill({ r.x, r.y, 1, r.h }, color);
+    fill({ r.x + r.w - 1, r.y, 1, r.h }, color);
+}
+
+void Canvas::line(int x0, int y0, int x1, int y1, uint32_t color) {
+    // Coordinates may come from a program, so keep the walk bounded.
+    auto far = [](int v) { return v < -16384 || v > 16384; };
+    if (far(x0) || far(y0) || far(x1) || far(y1)) return;
+    int dx = x1 > x0 ? x1 - x0 : x0 - x1, sx = x0 < x1 ? 1 : -1;
+    int dy = y1 > y0 ? y0 - y1 : y1 - y0, sy = y0 < y1 ? 1 : -1;
+    int err = dx + dy;
+    for (;;) {
+        if (clip.contains(x0, y0)) pix[static_cast<size_t>(y0) * static_cast<size_t>(w) + x0] = color;
+        if (x0 == x1 && y0 == y1) return;
+        int e2 = 2 * err;
+        if (e2 >= dy) { err += dy; x0 += sx; }
+        if (e2 <= dx) { err += dx; y0 += sy; }
+    }
+}
+
+void Canvas::glyph(int x, int y, char c, uint32_t fg) {
+    Rect r = Rect{ x, y, 8, 16 }.intersect(clip);
+    if (r.empty()) return;
+    const uint8_t* g = get_glyph_8x16(c);
+    for (int py = r.y; py < r.y + r.h; ++py) {
+        uint32_t* row = pix + static_cast<size_t>(py) * static_cast<size_t>(w);
+        uint8_t bits = g[py - y];
+        for (int px = r.x; px < r.x + r.w; ++px) {
+            if (bits & (0x80 >> (px - x))) row[px] = fg;
         }
     }
 }
 
-void fb_draw_char(const FramebufferInfo& fb, uint32_t x, uint32_t y, char c, uint32_t fg, uint32_t bg) {
-    if (!fb.available) return;
-    const uint8_t* glyph = get_glyph_8x16(c);
-    for (uint32_t row = 0; row < 16; ++row) {
-        uint8_t bits = glyph[row];
-        for (uint32_t col = 0; col < 8; ++col) {
-            uint32_t color = (bits & (0x80 >> col)) ? fg : bg;
-            put_pixel(fb, x + col, y + row, color);
-        }
-    }
+void Canvas::text(int x, int y, const char* s, size_t len, uint32_t fg) {
+    if (y >= clip.y + clip.h || y + 16 <= clip.y) return;
+    for (size_t i = 0; i < len && x < clip.x + clip.w; ++i, x += 8) glyph(x, y, s[i], fg);
 }
 
-void fb_draw_string(const FramebufferInfo& fb, uint32_t x, uint32_t y, const char* str, uint32_t fg, uint32_t bg) {
-    if (!fb.available || !str) return;
-    uint32_t cx = x;
-    for (uint32_t i = 0; str[i] != '\0'; ++i) {
-        fb_draw_char(fb, cx, y, str[i], fg, bg);
-        cx += 8;
+void Canvas::text(int x, int y, const char* s, uint32_t fg) { text(x, y, s, str_len(s), fg); }
+
+void Canvas::blit(int x, int y, const uint32_t* src, int srcW, int srcH) {
+    Rect r = Rect{ x, y, srcW, srcH }.intersect(clip);
+    if (r.empty()) return;
+    for (int py = r.y; py < r.y + r.h; ++py) {
+        memcpy(pix + static_cast<size_t>(py) * static_cast<size_t>(w) + r.x,
+               src + static_cast<size_t>(py - y) * static_cast<size_t>(srcW) + (r.x - x),
+               static_cast<size_t>(r.w) * 4);
     }
 }
 
 FramebufferInfo fb_init_from_multiboot2(uint64_t mb2_addr) {
     FramebufferInfo info{};
     if (mb2_addr == 0) return info;
-
-    uint32_t totalSize = *reinterpret_cast<const uint32_t*>(mb2_addr);
-    uint64_t ptr = mb2_addr + 8;
-    uint64_t end = mb2_addr + totalSize;
-
-    while (ptr < end) {
-        const auto* tag = reinterpret_cast<const MB2TagHeader*>(ptr);
-        if (tag->type == 0) break;
-
-        if (tag->type == 8 && tag->size >= sizeof(MB2TagFramebuffer)) {
-            const auto* fbTag = reinterpret_cast<const MB2TagFramebuffer*>(ptr);
-            if (fbTag->fb_type == 1 && fbTag->bpp == 32) {
-                info.addr = fbTag->addr;
-                info.pitch = fbTag->pitch;
-                info.width = fbTag->width;
-                info.height = fbTag->height;
-                info.bpp = fbTag->bpp;
-                info.available = true;
-                return info;
-            }
-        }
-
-        uint32_t alignedSize = (tag->size + 7) & ~7U;
-        ptr += alignedSize;
-    }
-
+    const auto* tag = reinterpret_cast<const MB2FramebufferTag*>(mb2_find_tag(mb2_addr, MB2_TAG_FRAMEBUFFER));
+    if (!tag || tag->fbType != 1 || (tag->bpp != 32 && tag->bpp != 24)) return info;
+    if (tag->width < 800 || tag->height < 600 || tag->width > 7680 || tag->height > 4320) return info;
+    info.base = static_cast<volatile uint8_t*>(vmm_map_mmio(tag->addr, static_cast<uint64_t>(tag->pitch) * tag->height));
+    info.pitch = tag->pitch;
+    info.width = tag->width;
+    info.height = tag->height;
+    info.bytesPerPixel = tag->bpp / 8;
+    info.redPos = tag->redPos;
+    info.greenPos = tag->greenPos;
+    info.bluePos = tag->bluePos;
+    info.available = info.base != nullptr;
     return info;
 }
 
-void fb_draw_desktop_scene(const FramebufferInfo& fb) {
-    if (!fb.available) return;
-
-    // 1. Windows 11-inspired vertical blue gradient wallpaper
-    for (uint32_t y = 0; y < fb.height; ++y) {
-        uint8_t r = static_cast<uint8_t>(10 + (y * 18) / fb.height);
-        uint8_t g = static_cast<uint8_t>(36 + (y * 54) / fb.height);
-        uint8_t b = static_cast<uint8_t>(84 + (y * 96) / fb.height);
-        uint32_t color = (0xFFU << 24) | (static_cast<uint32_t>(r) << 16) | (static_cast<uint32_t>(g) << 8) | b;
-        for (uint32_t x = 0; x < fb.width; ++x) {
-            put_pixel(fb, x, y, color);
+void fb_present(const FramebufferInfo& fb, const Canvas& back, Rect r) {
+    r = r.intersect({ 0, 0, back.w, back.h });
+    if (r.empty()) return;
+    bool native = fb.bytesPerPixel == 4 && fb.redPos == 16 && fb.greenPos == 8 && fb.bluePos == 0;
+    for (int y = r.y; y < r.y + r.h; ++y) {
+        const uint32_t* src = back.pix + static_cast<size_t>(y) * static_cast<size_t>(back.w) + r.x;
+        volatile uint8_t* dst = fb.base + static_cast<size_t>(y) * fb.pitch + static_cast<size_t>(r.x) * fb.bytesPerPixel;
+        if (native) {
+            memcpy(const_cast<uint8_t*>(dst), src, static_cast<size_t>(r.w) * 4);
+            continue;
+        }
+        for (int x = 0; x < r.w; ++x, dst += fb.bytesPerPixel) {
+            uint32_t c = src[x];
+            uint32_t v = (((c >> 16) & 0xFF) << fb.redPos) | (((c >> 8) & 0xFF) << fb.greenPos) | ((c & 0xFF) << fb.bluePos);
+            for (int b = 0; b < fb.bytesPerPixel; ++b) dst[b] = static_cast<uint8_t>(v >> (b * 8));
         }
     }
-
-    // 2. Centered Terminal Window (760x460)
-    uint32_t winW = 760;
-    uint32_t winH = 460;
-    uint32_t winX = (fb.width - winW) / 2;
-    uint32_t winY = (fb.height - winH) / 2 - 20;
-
-    fb_fill_rect(fb, winX - 2, winY - 2, winW + 4, winH + 4, 0xFF3A7BD5);
-    fb_fill_rect(fb, winX, winY, winW, 36, 0xFF141E30);
-    fb_fill_rect(fb, winX, winY + 36, winW, winH - 36, 0xFF0F172A);
-    fb_fill_rect(fb, winX + winW - 32, winY + 8, 20, 20, 0xFFE63946);
-
-    fb_draw_string(fb, winX + 14, winY + 10, "BriansSoftwareWindows11 Pro - Kernel Terminal (AGPLv3)", 0xFFF8FAFC, 0xFF141E30);
-    fb_draw_char(fb, winX + winW - 26, winY + 10, 'X', 0xFFFFFFFF, 0xFFE63946);
-
-    // 3. Bottom Centered Taskbar
-    uint32_t tbH = 48;
-    uint32_t tbY = fb.height - tbH;
-    fb_fill_rect(fb, 0, tbY, fb.width, tbH, 0xFF0D1321);
-
-    uint32_t startX = (fb.width / 2) - 80;
-    uint32_t startY = tbY + 12;
-    fb_fill_rect(fb, startX,      startY,      10, 10, 0xFF38B6FF);
-    fb_fill_rect(fb, startX + 12, startY,      10, 10, 0xFF38B6FF);
-    fb_fill_rect(fb, startX,      startY + 12, 10, 10, 0xFF38B6FF);
-    fb_fill_rect(fb, startX + 12, startY + 12, 10, 10, 0xFF38B6FF);
-
-    fb_fill_rect(fb, startX + 38, startY, 22, 22, 0xFFFFB703);
-    fb_fill_rect(fb, startX + 72, startY, 22, 22, 0xFF2EC4B6);
-    fb_fill_rect(fb, startX + 106, startY, 22, 22, 0xFF8338EC);
-
-    fb_draw_string(fb, fb.width - 140, tbY + 16, "AGPLv3 | x86_64", 0xFF94A3B8, 0xFF0D1321);
 }
 
 } // namespace BriansKernel

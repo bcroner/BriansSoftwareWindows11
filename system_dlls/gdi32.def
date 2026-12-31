@@ -1,0 +1,25 @@
+; Exports of gdi32.dll. Copyright (C) 2026 Brian Croner / Brians Software
+; SPDX-License-Identifier: AGPL-3.0-or-later
+LIBRARY gdi32.dll
+EXPORTS
+    CreateFontA
+    CreatePen
+    CreateSolidBrush
+    DeleteObject
+    GetStockObject
+    GetTextExtentPoint32A
+    GetTextMetricsA
+    LineTo
+    MoveToEx
+    PatBlt
+    Rectangle
+    SelectObject
+    SetBkColor
+    SetBkMode
+    SetPixel
+    SetTextColor
+    StretchDIBits
+    TextOutA
+    __xmm@0000000000000000000000ff000000ff
+    __xmm@00000000000000000000ff000000ff00
+    __xmm@0000000000000000ff000000ff000000

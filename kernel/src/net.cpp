@@ -2,1223 +2,812 @@
 // Copyright (C) 2026 Brian Croner / Brians Software
 
 #include "net.hpp"
+#include "kutil.hpp"
 #include "pmm.hpp"
-#include "keyboard.hpp"
+#include "scheduler.hpp"
+#include "terminal.hpp"
 
 namespace {
 
-constexpr uint16_t PCI_CONFIG_ADDR = 0xCF8;
-constexpr uint16_t PCI_CONFIG_DATA = 0xCFC;
+using namespace BriansKernel;
 
-// Intel 82540EM (QEMU default -nic model=e1000)
-constexpr uint16_t INTEL_VENDOR_ID = 0x8086;
-constexpr uint16_t E1000_DEVICE_ID = 0x100E;
+// ---- Intel E1000 -------------------------------------------------------------
 
-// E1000 MMIO Registers
-constexpr uint32_t REG_CTRL   = 0x0000;
-constexpr uint32_t REG_STATUS = 0x0008;
-constexpr uint32_t REG_EERD   = 0x0014;
-constexpr uint32_t REG_ICR    = 0x00C0;
-constexpr uint32_t REG_IMS    = 0x00D0;
-constexpr uint32_t REG_RCTL   = 0x0100;
-constexpr uint32_t REG_TCTL   = 0x0400;
-constexpr uint32_t REG_TIPG   = 0x0410;
-constexpr uint32_t REG_RDBAL  = 0x2800;
-constexpr uint32_t REG_RDBAH  = 0x2804;
-constexpr uint32_t REG_RDLEN  = 0x2808;
-constexpr uint32_t REG_RDH    = 0x2810;
-constexpr uint32_t REG_RDT    = 0x2818;
-constexpr uint32_t REG_TDBAL  = 0x3800;
-constexpr uint32_t REG_TDBAH  = 0x3804;
-constexpr uint32_t REG_TDLEN  = 0x3808;
-constexpr uint32_t REG_TDH    = 0x3810;
-constexpr uint32_t REG_TDT    = 0x3818;
-constexpr uint32_t REG_RAL0   = 0x5400;
-constexpr uint32_t REG_RAH0   = 0x5404;
+constexpr uint32_t REG_CTRL = 0x0000, REG_EERD = 0x0014, REG_ICR = 0x00C0, REG_IMC = 0x00D8;
+constexpr uint32_t REG_RCTL = 0x0100, REG_TCTL = 0x0400, REG_TIPG = 0x0410;
+constexpr uint32_t REG_RDBAL = 0x2800, REG_RDBAH = 0x2804, REG_RDLEN = 0x2808, REG_RDH = 0x2810, REG_RDT = 0x2818;
+constexpr uint32_t REG_TDBAL = 0x3800, REG_TDBAH = 0x3804, REG_TDLEN = 0x3808, REG_TDH = 0x3810, REG_TDT = 0x3818;
+constexpr uint32_t REG_MTA = 0x5200, REG_RAL0 = 0x5400, REG_RAH0 = 0x5404;
 
-struct [[gnu::packed]] E1000RxDesc {
-    uint64_t addr;
-    uint16_t length;
-    uint16_t checksum;
-    uint8_t  status;
-    uint8_t  errors;
-    uint16_t special;
-};
+struct [[gnu::packed]] RxDesc { uint64_t addr; uint16_t length, checksum; uint8_t status, errors; uint16_t special; };
+struct [[gnu::packed]] TxDesc { uint64_t addr; uint16_t length; uint8_t cso, cmd, status, css; uint16_t special; };
 
-struct [[gnu::packed]] E1000TxDesc {
-    uint64_t addr;
-    uint16_t length;
-    uint8_t  cso;
-    uint8_t  cmd;
-    uint8_t  status;
-    uint8_t  css;
-    uint16_t special;
-};
+constexpr uint16_t RX_COUNT = 128, TX_COUNT = 16;
+constexpr size_t   BUF_SIZE = 2048, MAX_FRAME = 1514;
 
-constexpr size_t NUM_RX_DESC = 16;
-constexpr size_t NUM_TX_DESC = 16;
+volatile uint8_t* g_mmio = nullptr;
+volatile RxDesc*  g_rx = nullptr;
+volatile TxDesc*  g_tx = nullptr;
+uint8_t* g_rxBuf = nullptr;
+uint8_t* g_txBuf = nullptr;
+uint16_t g_rxCur = 0, g_txCur = 0;
+uint16_t g_deviceId = 0;
+bool     g_ready = false;
+uint8_t  g_mac[6];
 
-volatile uint8_t* g_mmioBase = nullptr;
-bool g_nicReady = false;
-uint8_t g_mac[6] = {0x52, 0x54, 0x00, 0x12, 0x34, 0x56};
-uint8_t g_localIp[4]   = {10, 0, 2, 15}; // QEMU SLIRP guest IP
-uint8_t g_gatewayIp[4] = {10, 0, 2, 2};
-uint8_t g_gatewayMac[6] = {};
-bool    g_hasGatewayMac = false;  // QEMU SLIRP gateway IP
+void     reg_write(uint32_t r, uint32_t v) { *reinterpret_cast<volatile uint32_t*>(g_mmio + r) = v; }
+uint32_t reg_read(uint32_t r) { return *reinterpret_cast<volatile uint32_t*>(g_mmio + r); }
 
-E1000RxDesc* g_rxDescs = nullptr;
-uint8_t*     g_rxBufs[NUM_RX_DESC];
-uint16_t     g_rxCur = 0;
+uint32_t pci_addr(uint32_t bus, uint32_t slot, uint32_t off) { return 0x80000000U | (bus << 16) | (slot << 11) | off; }
+uint32_t pci_read(uint32_t bus, uint32_t slot, uint32_t off) { outl(0xCF8, pci_addr(bus, slot, off)); return inl(0xCFC); }
+void     pci_write(uint32_t bus, uint32_t slot, uint32_t off, uint32_t v) { outl(0xCF8, pci_addr(bus, slot, off)); outl(0xCFC, v); }
 
-E1000TxDesc* g_txDescs = nullptr;
-uint8_t*     g_txBufs[NUM_TX_DESC];
-uint16_t     g_txCur = 0;
-
-inline void outl(uint16_t port, uint32_t val) {
-    asm volatile("outl %0, %1" : : "a"(val), "Nd"(port));
-}
-
-inline uint32_t inl(uint16_t port) {
-    uint32_t ret;
-    asm volatile("inl %1, %0" : "=a"(ret) : "Nd"(port));
-    return ret;
-}
-
-uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset) {
-    uint32_t addr = (1U << 31) |
-                    (static_cast<uint32_t>(bus) << 16) |
-                    (static_cast<uint32_t>(slot) << 11) |
-                    (static_cast<uint32_t>(func) << 8) |
-                    (offset & 0xFC);
-    outl(PCI_CONFIG_ADDR, addr);
-    return inl(PCI_CONFIG_DATA);
-}
-
-void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset, uint32_t val) {
-    uint32_t addr = (1U << 31) |
-                    (static_cast<uint32_t>(bus) << 16) |
-                    (static_cast<uint32_t>(slot) << 11) |
-                    (static_cast<uint32_t>(func) << 8) |
-                    (offset & 0xFC);
-    outl(PCI_CONFIG_ADDR, addr);
-    outl(PCI_CONFIG_DATA, val);
-}
-
-inline void mmio_write32(uint32_t reg, uint32_t val) {
-    *reinterpret_cast<volatile uint32_t*>(g_mmioBase + reg) = val;
-}
-
-inline uint32_t mmio_read32(uint32_t reg) {
-    return *reinterpret_cast<volatile uint32_t*>(g_mmioBase + reg);
-}
-
-uint16_t e1000_read_eeprom(uint8_t addr) {
-    mmio_write32(REG_EERD, 1U | (static_cast<uint32_t>(addr) << 8));
-    for (int i = 0; i < 10000; ++i) {
-        uint32_t val = mmio_read32(REG_EERD);
-        if (val & (1U << 4)) {
-            return static_cast<uint16_t>((val >> 16) & 0xFFFF);
-        }
+uint16_t eeprom_read(uint32_t addr) {
+    reg_write(REG_EERD, 1U | (addr << 8));
+    for (int i = 0; i < 100000; ++i) {
+        uint32_t v = reg_read(REG_EERD);
+        if (v & (1U << 4)) return static_cast<uint16_t>(v >> 16);
     }
     return 0;
 }
 
-void print_hex8(uint8_t v) {
-    const char* hex = "0123456789ABCDEF";
-    BriansKernel::console_putchar(hex[(v >> 4) & 0xF]);
-    BriansKernel::console_putchar(hex[v & 0xF]);
-}
-
-void print_u32(uint32_t val) {
-    char buf[16];
-    int idx = 0;
-    if (val == 0) {
-        BriansKernel::console_putchar('0');
-        return;
-    }
-    while (val > 0 && idx < 15) {
-        buf[idx++] = static_cast<char>('0' + (val % 10));
-        val /= 10;
-    }
-    while (idx > 0) BriansKernel::console_putchar(buf[--idx]);
-}
-
-} // namespace
-
-namespace {
-
-inline uint16_t htons(uint16_t v) {
-    return static_cast<uint16_t>((v << 8) | (v >> 8));
-}
-
-uint16_t internet_checksum(const void* data, size_t len) {
-    const auto* ptr = static_cast<const uint8_t*>(data);
-    uint32_t sum = 0;
-    for (size_t i = 0; i + 1 < len; i += 2) {
-        sum += (static_cast<uint32_t>(ptr[i]) << 8) | ptr[i + 1];
-    }
-    if (len & 1) {
-        sum += static_cast<uint32_t>(ptr[len - 1]) << 8;
-    }
-    while (sum >> 16) {
-        sum = (sum & 0xFFFF) + (sum >> 16);
-    }
-    return static_cast<uint16_t>(~sum);
-}
-
-void e1000_send_raw(const void* frame, size_t len) {
-    if (!g_nicReady || len > 1518) return;
-    uint16_t idx = g_txCur;
-    const auto* src = static_cast<const uint8_t*>(frame);
-    for (size_t i = 0; i < len; ++i) g_txBufs[idx][i] = src[i];
-
-    g_txDescs[idx].length = static_cast<uint16_t>(len);
-    g_txDescs[idx].cmd    = (1 << 0) | (1 << 1) | (1 << 3); // EOP | IFCS | RS
-    g_txDescs[idx].status = 0;
-
-    g_txCur = (g_txCur + 1) % NUM_TX_DESC;
-    mmio_write32(REG_TDT, g_txCur);
-
-    for (int i = 0; i < 100000; ++i) {
-        if (g_txDescs[idx].status & 0x01) break;
-    }
-}
-
-bool e1000_poll_rx(uint8_t* outFrame, uint16_t* outLen) {
-    if (!g_nicReady) return false;
-    uint16_t idx = g_rxCur;
-    if ((g_rxDescs[idx].status & 0x01) == 0) return false;
-
-    uint16_t len = g_rxDescs[idx].length;
-    if (len > 1518) len = 1518;
-    for (uint16_t i = 0; i < len; ++i) outFrame[i] = g_rxBufs[idx][i];
-    *outLen = len;
-
-    g_rxDescs[idx].status = 0;
-    mmio_write32(REG_RDT, idx);
-    g_rxCur = (g_rxCur + 1) % NUM_RX_DESC;
+bool send_frame(const uint8_t* frame, size_t len) {
+    if (!g_ready || len > MAX_FRAME) return false;
+    volatile TxDesc& d = g_tx[g_txCur];
+    if (!(d.status & 1)) return false; // ring full
+    uint8_t* buf = g_txBuf + g_txCur * BUF_SIZE;
+    memcpy(buf, frame, len);
+    if (len < 60) { memset(buf + len, 0, 60 - len); len = 60; }
+    d.length = static_cast<uint16_t>(len);
+    d.cmd = 0x0B; // end of packet, insert FCS, report status
+    d.status = 0;
+    g_txCur = static_cast<uint16_t>((g_txCur + 1) % TX_COUNT);
+    asm volatile("" : : : "memory");
+    reg_write(REG_TDT, g_txCur);
+    for (int i = 0; i < 100000 && !(d.status & 1); ++i) asm volatile("pause");
     return true;
 }
 
-bool resolve_ip_mac(const uint8_t targetIp[4], uint8_t outMac[6]) {
-    uint8_t pkt[42] = {};
-    for (int i = 0; i < 6; ++i) pkt[i] = 0xFF;
-    for (int i = 0; i < 6; ++i) pkt[6 + i] = g_mac[i];
-    pkt[12] = 0x08; pkt[13] = 0x06;
-    pkt[14] = 0x00; pkt[15] = 0x01;
-    pkt[16] = 0x08; pkt[17] = 0x00;
-    pkt[18] = 6;    pkt[19] = 4;
-    pkt[20] = 0x00; pkt[21] = 0x01;
-    for (int i = 0; i < 6; ++i) pkt[22 + i] = g_mac[i];
-    for (int i = 0; i < 4; ++i) pkt[28 + i] = g_localIp[i];
-    for (int i = 0; i < 4; ++i) pkt[38 + i] = targetIp[i];
+size_t recv_frame(uint8_t out[BUF_SIZE]) {
+    volatile RxDesc& d = g_rx[g_rxCur];
+    if (!g_ready || !(d.status & 1)) return 0;
+    size_t len = (d.errors == 0 && (d.status & 2) && d.length <= MAX_FRAME) ? d.length : 0;
+    if (len) memcpy(out, g_rxBuf + g_rxCur * BUF_SIZE, len);
+    d.status = 0;
+    reg_write(REG_RDT, g_rxCur);
+    g_rxCur = static_cast<uint16_t>((g_rxCur + 1) % RX_COUNT);
+    return len;
+}
 
-    e1000_send_raw(pkt, sizeof(pkt));
+// ---- IPv4 ----------------------------------------------------------------------
 
-    uint8_t rx[1520];
-    uint16_t rxLen = 0;
-    for (int attempt = 0; attempt < 200000; ++attempt) {
-        if (e1000_poll_rx(rx, &rxLen) && rxLen >= 42) {
-            if (rx[12] == 0x08 && rx[13] == 0x06 && rx[20] == 0x00 && rx[21] == 0x02) {
-                if (rx[28] == targetIp[0] && rx[29] == targetIp[1] &&
-                    rx[30] == targetIp[2] && rx[31] == targetIp[3]) {
-                    for (int i = 0; i < 6; ++i) outMac[i] = rx[22 + i];
-                    return true;
-                }
-            }
+constexpr uint8_t PROTO_ICMP = 1, PROTO_TCP = 6, PROTO_UDP = 17;
+
+struct Ip4 {
+    uint8_t b[4];
+    bool operator==(const Ip4& o) const { return memcmp(b, o.b, 4) == 0; }
+    bool zero() const { return !(b[0] | b[1] | b[2] | b[3]); }
+};
+
+Ip4  g_ip{}, g_mask{}, g_gateway{}, g_dns{};
+bool g_leased = false;
+KMutex g_lock; // one network operation at a time
+
+struct ArpEntry { Ip4 ip; uint8_t mac[6]; bool valid; };
+ArpEntry g_arp[8];
+size_t   g_arpNext = 0;
+
+uint16_t be16(const uint8_t* p) { return static_cast<uint16_t>((p[0] << 8) | p[1]); }
+uint32_t be32(const uint8_t* p) { return (static_cast<uint32_t>(be16(p)) << 16) | be16(p + 2); }
+void put16(uint8_t* p, uint32_t v) { p[0] = static_cast<uint8_t>(v >> 8); p[1] = static_cast<uint8_t>(v); }
+void put32(uint8_t* p, uint32_t v) { put16(p, v >> 16); put16(p + 2, v & 0xFFFF); }
+
+uint32_t sum16(const uint8_t* p, size_t len, uint32_t sum = 0) {
+    for (size_t i = 0; i + 1 < len; i += 2) sum += be16(p + i);
+    if (len & 1) sum += static_cast<uint32_t>(p[len - 1]) << 8;
+    return sum;
+}
+uint16_t fold(uint32_t sum) {
+    while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
+    return static_cast<uint16_t>(~sum);
+}
+uint16_t l4_checksum(const Ip4& src, const Ip4& dst, uint8_t proto, const uint8_t* seg, size_t len) {
+    return fold(sum16(seg, len, sum16(dst.b, 4, sum16(src.b, 4, proto + static_cast<uint32_t>(len)))));
+}
+
+uint32_t random32() {
+    static uint64_t state = 0;
+    uint32_t lo, hi;
+    asm volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    state = (state ^ lo ^ (static_cast<uint64_t>(hi) << 32) ^ g_mac[5]) * 6364136223846793005ULL + 1442695040888963407ULL;
+    return static_cast<uint32_t>(state >> 32);
+}
+
+void arp_learn(const Ip4& ip, const uint8_t* mac) {
+    if (ip.zero()) return;
+    for (ArpEntry& e : g_arp) if (e.valid && e.ip == ip) { memcpy(e.mac, mac, 6); return; }
+    ArpEntry& e = g_arp[g_arpNext++ % 8];
+    e.ip = ip;
+    memcpy(e.mac, mac, 6);
+    e.valid = true;
+}
+
+void send_arp(uint16_t op, const uint8_t* dstMac, const Ip4& target) {
+    uint8_t p[42] = {};
+    if (op == 1) memset(p, 0xFF, 6); else memcpy(p, dstMac, 6);
+    memcpy(p + 6, g_mac, 6);
+    put16(p + 12, 0x0806);
+    put16(p + 14, 1);
+    put16(p + 16, 0x0800);
+    p[18] = 6; p[19] = 4;
+    put16(p + 20, op);
+    memcpy(p + 22, g_mac, 6);
+    memcpy(p + 28, g_ip.b, 4);
+    if (op == 2) memcpy(p + 32, dstMac, 6);
+    memcpy(p + 38, target.b, 4);
+    send_frame(p, sizeof(p));
+}
+
+void send_ip_to_mac(const uint8_t* mac, const Ip4& src, const Ip4& dst, uint8_t proto, const uint8_t* data, size_t len) {
+    uint8_t p[MAX_FRAME];
+    if (len > MAX_FRAME - 34) return;
+    memcpy(p, mac, 6);
+    memcpy(p + 6, g_mac, 6);
+    put16(p + 12, 0x0800);
+    uint8_t* ip = p + 14;
+    memset(ip, 0, 20);
+    ip[0] = 0x45;
+    put16(ip + 2, static_cast<uint32_t>(20 + len));
+    static uint16_t ident = 0;
+    put16(ip + 4, ++ident);
+    ip[8] = 64;
+    ip[9] = proto;
+    memcpy(ip + 12, src.b, 4);
+    memcpy(ip + 16, dst.b, 4);
+    put16(ip + 10, fold(sum16(ip, 20)));
+    memcpy(ip + 20, data, len);
+    send_frame(p, 34 + len);
+}
+
+struct Packet {
+    uint8_t  frame[BUF_SIZE];
+    uint8_t  proto, ttl;
+    Ip4      src;
+    const uint8_t* data;
+    size_t   len;
+};
+
+// Takes one frame off the ring. ARP and incoming pings are answered here.
+// Returns 0 when the ring is empty, 1 when a frame was consumed, 2 when `p`
+// holds a valid IPv4 packet for this machine.
+int receive(Packet& p) {
+    size_t n = recv_frame(p.frame);
+    if (!n) return g_rx[g_rxCur].status & 1 ? 1 : 0;
+    const uint8_t* f = p.frame;
+    if (n >= 42 && be16(f + 12) == 0x0806) {
+        Ip4 from, to;
+        memcpy(from.b, f + 28, 4);
+        memcpy(to.b, f + 38, 4);
+        if (!g_ip.zero() && to == g_ip) {
+            arp_learn(from, f + 22);
+            if (be16(f + 20) == 1) send_arp(2, f + 22, from);
+        }
+        return 1;
+    }
+    if (n < 34 || be16(f + 12) != 0x0800) return 1;
+    const uint8_t* ip = f + 14;
+    size_t ihl = (ip[0] & 0x0F) * 4U, total = be16(ip + 2);
+    if ((ip[0] >> 4) != 4 || ihl < 20 || total < ihl || total > n - 14 || fold(sum16(ip, ihl)) != 0) return 1;
+    if (be16(ip + 6) & 0x3FFF) return 1; // fragments are not reassembled
+    Ip4 to;
+    memcpy(to.b, ip + 16, 4);
+    bool broadcast = to.b[0] == 255 && to.b[1] == 255 && to.b[2] == 255 && to.b[3] == 255;
+    if (!broadcast && !(to == g_ip) && !g_ip.zero()) return 1;
+    p.ttl = ip[8];
+    p.proto = ip[9];
+    memcpy(p.src.b, ip + 12, 4);
+    p.data = ip + ihl;
+    p.len = total - ihl;
+    if (p.proto == PROTO_ICMP && p.len >= 8 && p.len <= 1480 && p.data[0] == 8 && !broadcast) {
+        uint8_t reply[1480];
+        memcpy(reply, p.data, p.len);
+        reply[0] = 0;
+        put16(reply + 2, 0);
+        put16(reply + 2, fold(sum16(reply, p.len)));
+        send_ip_to_mac(f + 6, g_ip, p.src, PROTO_ICMP, reply, p.len);
+        return 1;
+    }
+    return 2;
+}
+
+// Runs match(packet) on arriving packets until it returns true or time runs out.
+template <typename F>
+bool wait_packet(uint64_t ticks, F match) {
+    static Packet p; // guarded by g_lock
+    uint64_t start = scheduler_ticks();
+    for (;;) {
+        while (int kind = receive(p)) if (kind == 2 && match(p)) return true;
+        if (scheduler_ticks() - start >= ticks || task_abort_requested()) return false;
+        task_sleep(1);
+    }
+}
+
+bool route(const Ip4& dst, uint8_t mac[6]) {
+    Ip4 hop = dst;
+    for (int i = 0; i < 4; ++i) if ((dst.b[i] ^ g_ip.b[i]) & g_mask.b[i]) hop = g_gateway;
+    if (hop.zero()) return false;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        for (const ArpEntry& e : g_arp) if (e.valid && e.ip == hop) { memcpy(mac, e.mac, 6); return true; }
+        if (attempt == 3) break;
+        send_arp(1, nullptr, hop);
+        for (int i = 0; i < 10; ++i) { // up to a second
+            bool known = false;
+            wait_packet(i < 5 ? 1 : TIMER_HZ / 5, [](const Packet&) { return false; });
+            for (const ArpEntry& e : g_arp) known = known || (e.valid && e.ip == hop);
+            if (known) break;
         }
     }
     return false;
 }
 
-bool resolve_gateway_mac(uint8_t outMac[6]) {
-    // Ethernet (14) + ARP (28) = 42 bytes
-    uint8_t pkt[42] = {};
-    for (int i = 0; i < 6; ++i) pkt[i] = 0xFF;       // Broadcast dst
-    for (int i = 0; i < 6; ++i) pkt[6 + i] = g_mac[i]; // Src MAC
-    pkt[12] = 0x08; pkt[13] = 0x06;                    // EtherType ARP
+void send_udp(const uint8_t* mac, const Ip4& src, const Ip4& dst, uint16_t sport, uint16_t dport, const uint8_t* data, size_t len) {
+    uint8_t seg[600];
+    if (len > sizeof(seg) - 8) return;
+    put16(seg, sport);
+    put16(seg + 2, dport);
+    put16(seg + 4, static_cast<uint32_t>(8 + len));
+    put16(seg + 6, 0);
+    memcpy(seg + 8, data, len);
+    uint16_t c = l4_checksum(src, dst, PROTO_UDP, seg, 8 + len);
+    put16(seg + 6, c ? c : 0xFFFF);
+    send_ip_to_mac(mac, src, dst, PROTO_UDP, seg, 8 + len);
+}
 
-    pkt[14] = 0x00; pkt[15] = 0x01; // HTYPE Ethernet
-    pkt[16] = 0x08; pkt[17] = 0x00; // PTYPE IPv4
-    pkt[18] = 6;    pkt[19] = 4;    // HLEN=6, PLEN=4
-    pkt[20] = 0x00; pkt[21] = 0x01; // OPER Request (1)
-    for (int i = 0; i < 6; ++i) pkt[22 + i] = g_mac[i];
-    for (int i = 0; i < 4; ++i) pkt[28 + i] = g_localIp[i];
-    for (int i = 0; i < 4; ++i) pkt[38 + i] = g_gatewayIp[i];
+const uint8_t* udp_payload(const Packet& p, uint16_t sport, uint16_t dport, size_t& len) {
+    if (p.proto != PROTO_UDP || p.len < 8 || be16(p.data) != sport || be16(p.data + 2) != dport) return nullptr;
+    size_t n = be16(p.data + 4);
+    if (n < 8 || n > p.len) return nullptr;
+    len = n - 8;
+    return p.data + 8;
+}
 
-    e1000_send_raw(pkt, sizeof(pkt));
+// ---- DHCP ------------------------------------------------------------------------
 
-    uint8_t rx[1520];
-    uint16_t rxLen = 0;
-    for (int attempt = 0; attempt < 200000; ++attempt) {
-        if (e1000_poll_rx(rx, &rxLen) && rxLen >= 42) {
-            if (rx[12] == 0x08 && rx[13] == 0x06 && rx[20] == 0x00 && rx[21] == 0x02) {
-                for (int i = 0; i < 6; ++i) outMac[i] = rx[22 + i];
-                return true;
+struct Lease { Ip4 ip, server, mask, gateway, dns; };
+
+bool dhcp_exchange(uint32_t xid, uint8_t type, uint8_t expect, Lease& lease) {
+    uint8_t m[300] = {};
+    m[0] = 1; m[1] = 1; m[2] = 6;
+    put32(m + 4, xid);
+    put16(m + 10, 0x8000);
+    memcpy(m + 28, g_mac, 6);
+    put32(m + 236, 0x63825363);
+    size_t o = 240;
+    m[o++] = 53; m[o++] = 1; m[o++] = type;
+    if (type == 3) {
+        m[o++] = 50; m[o++] = 4; memcpy(m + o, lease.ip.b, 4); o += 4;
+        m[o++] = 54; m[o++] = 4; memcpy(m + o, lease.server.b, 4); o += 4;
+    }
+    m[o++] = 55; m[o++] = 3; m[o++] = 1; m[o++] = 3; m[o++] = 6;
+    m[o] = 255;
+
+    const uint8_t all[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+    const Ip4 none{}, broadcast{ { 255, 255, 255, 255 } };
+    for (int attempt = 0; attempt < 4 && !task_abort_requested(); ++attempt) {
+        send_udp(all, none, broadcast, 68, 67, m, sizeof(m));
+        bool got = wait_packet(TIMER_HZ * 2, [&](const Packet& p) {
+            size_t len;
+            const uint8_t* d = udp_payload(p, 67, 68, len);
+            if (!d || len < 241 || d[0] != 2 || be32(d + 4) != xid || be32(d + 236) != 0x63825363) return false;
+            Lease l = lease;
+            memcpy(l.ip.b, d + 16, 4);
+            uint8_t kind = 0;
+            for (size_t i = 240; i < len && d[i] != 255;) {
+                if (d[i] == 0) { ++i; continue; }
+                if (i + 1 >= len || i + 2 + d[i + 1] > len) break;
+                const uint8_t* v = d + i + 2;
+                uint8_t n = d[i + 1];
+                if (d[i] == 53 && n >= 1) kind = v[0];
+                else if (d[i] == 54 && n >= 4) memcpy(l.server.b, v, 4);
+                else if (d[i] == 1 && n >= 4) memcpy(l.mask.b, v, 4);
+                else if (d[i] == 3 && n >= 4) memcpy(l.gateway.b, v, 4);
+                else if (d[i] == 6 && n >= 4) memcpy(l.dns.b, v, 4);
+                i += 2U + n;
             }
-        }
+            if (kind != expect || l.ip.zero()) return false;
+            lease = l;
+            return true;
+        });
+        if (got) return true;
     }
     return false;
+}
+
+bool configure() {
+    if (!g_ready) return false;
+    g_ip = {}; // accept replies to any address until the lease is ours
+    g_leased = false;
+    memset(g_arp, 0, sizeof(g_arp));
+    Lease lease{};
+    lease.mask = { { 255, 255, 255, 0 } };
+    uint32_t xid = random32();
+    if (!dhcp_exchange(xid, 1, 2, lease) || !dhcp_exchange(xid, 3, 5, lease)) return false;
+    g_ip = lease.ip;
+    g_mask = lease.mask;
+    g_gateway = lease.gateway;
+    g_dns = lease.dns;
+    g_leased = true;
+    return true;
+}
+
+bool ensure_configured() { return g_leased || configure(); }
+
+// ---- DNS -------------------------------------------------------------------------
+
+bool parse_ip(const char* s, Ip4& out) {
+    for (int i = 0; i < 4; ++i) {
+        uint32_t v = 0;
+        int digits = 0;
+        for (; *s >= '0' && *s <= '9' && digits < 4; ++s, ++digits) v = v * 10 + static_cast<uint32_t>(*s - '0');
+        if (!digits || v > 255) return false;
+        out.b[i] = static_cast<uint8_t>(v);
+        if (i < 3 && *s++ != '.') return false;
+    }
+    return *s == '\0';
+}
+
+size_t skip_name(const uint8_t* m, size_t len, size_t pos) {
+    while (pos < len) {
+        uint8_t n = m[pos];
+        if (n == 0) return pos + 1;
+        if ((n & 0xC0) == 0xC0) return pos + 2;
+        pos += 1U + n;
+    }
+    return len;
+}
+
+bool resolve(const char* host, Ip4& out) {
+    if (parse_ip(host, out)) return true;
+    if (g_dns.zero()) return false;
+    uint8_t q[300] = {};
+    uint16_t id = static_cast<uint16_t>(random32());
+    uint16_t port = static_cast<uint16_t>(49152 + random32() % 16000);
+    put16(q, id);
+    q[2] = 1; // recursion desired
+    q[5] = 1; // one question
+    size_t o = 12;
+    for (const char* s = host; *s;) {
+        size_t n = 0;
+        while (s[n] && s[n] != '.') ++n;
+        if (n == 0 || n > 63 || o + n + 6 > 268) return false;
+        q[o++] = static_cast<uint8_t>(n);
+        memcpy(q + o, s, n);
+        o += n;
+        s += n;
+        if (*s == '.') ++s;
+    }
+    if (o == 12) return false;
+    ++o; // root label
+    put16(q + o, 1);     // A
+    put16(q + o + 2, 1); // IN
+    o += 4;
+
+    uint8_t mac[6];
+    if (!route(g_dns, mac)) return false;
+    bool answered = false, found = false;
+    for (int attempt = 0; attempt < 3 && !answered && !task_abort_requested(); ++attempt) {
+        send_udp(mac, g_ip, g_dns, port, 53, q, o);
+        answered = wait_packet(TIMER_HZ * 3, [&](const Packet& p) {
+            size_t len;
+            const uint8_t* m = udp_payload(p, 53, port, len);
+            if (!m || len < 12 || be16(m) != id || !(m[2] & 0x80)) return false;
+            size_t pos = 12;
+            for (int i = be16(m + 4); i > 0; --i) pos = skip_name(m, len, pos) + 4;
+            for (int i = be16(m + 6); i > 0 && !found; --i) {
+                pos = skip_name(m, len, pos);
+                if (pos + 10 > len) break;
+                uint16_t type = be16(m + pos), size = be16(m + pos + 8);
+                pos += 10;
+                if (pos + size > len) break;
+                if (type == 1 && size == 4) { memcpy(out.b, m + pos, 4); found = true; }
+                pos += size;
+            }
+            return true;
+        });
+    }
+    return found;
+}
+
+// ---- TCP client --------------------------------------------------------------------
+
+constexpr uint8_t FIN = 0x01, SYN = 0x02, RST = 0x04, PSH = 0x08, ACK = 0x10;
+
+struct TcpConn {
+    uint8_t  mac[6];
+    Ip4      peer;
+    uint16_t sport, dport;
+    uint32_t snd, rcv;
+};
+
+void tcp_send(const TcpConn& c, uint32_t seq, uint8_t flags, const uint8_t* data = nullptr, size_t len = 0) {
+    uint8_t seg[1480] = {};
+    size_t hdr = flags & SYN ? 24 : 20;
+    if (hdr + len > sizeof(seg)) return;
+    put16(seg, c.sport);
+    put16(seg + 2, c.dport);
+    put32(seg + 4, seq);
+    put32(seg + 8, flags & ACK ? c.rcv : 0);
+    seg[12] = static_cast<uint8_t>((hdr / 4) << 4);
+    seg[13] = flags;
+    put16(seg + 14, 32768);
+    if (flags & SYN) { seg[20] = 2; seg[21] = 4; put16(seg + 22, 1460); }
+    memcpy(seg + hdr, data, len);
+    put16(seg + 16, l4_checksum(g_ip, c.peer, PROTO_TCP, seg, hdr + len));
+    send_ip_to_mac(c.mac, g_ip, c.peer, PROTO_TCP, seg, hdr + len);
+}
+
+struct Segment { uint32_t seq, ack; uint8_t flags; const uint8_t* data; size_t len; };
+
+bool tcp_parse(const TcpConn& c, const Packet& p, Segment& s) {
+    if (p.proto != PROTO_TCP || p.len < 20 || !(p.src == c.peer)) return false;
+    if (be16(p.data) != c.dport || be16(p.data + 2) != c.sport) return false;
+    size_t hdr = static_cast<size_t>(p.data[12] >> 4) * 4;
+    if (hdr < 20 || hdr > p.len || l4_checksum(p.src, g_ip, PROTO_TCP, p.data, p.len) != 0) return false;
+    s = { be32(p.data + 4), be32(p.data + 8), p.data[13], p.data + hdr, p.len - hdr };
+    return true;
+}
+
+// ---- HTTP -----------------------------------------------------------------------------
+
+constexpr size_t HEAD_CAP = 16384;
+
+struct HttpParser {
+    char*    head;
+    size_t   headLen;
+    bool     headDone, chunked, haveLength;
+    uint64_t length;   // Content-Length
+    uint64_t received; // body bytes seen
+    uint32_t status;
+    uint8_t* body;
+    size_t   cap;
+
+    const char* header(const char* name) const {
+        size_t n = str_len(name);
+        for (size_t i = 0; i + n < headLen; ++i) {
+            if (head[i] != '\n' || !str_istarts(head + i + 1, name)) continue;
+            const char* v = head + i + 1 + n;
+            while (*v == ' ') ++v;
+            return v;
+        }
+        return nullptr;
+    }
+
+    bool feed(const uint8_t* d, size_t n) { // false: the response is not HTTP
+        while (n && !headDone) {
+            if (headLen + 1 >= HEAD_CAP) return false;
+            head[headLen++] = static_cast<char>(*d++);
+            --n;
+            head[headLen] = '\0';
+            if (headLen < 4 || memcmp(head + headLen - 4, "\r\n\r\n", 4) != 0) continue;
+            headDone = true;
+            if (!str_istarts(head, "HTTP/1.") || headLen < 12) return false;
+            for (int i = 9; i < 12; ++i) status = status * 10 + static_cast<uint32_t>(head[i] - '0');
+            if (const char* v = header("Content-Length:")) {
+                haveLength = true;
+                while (*v >= '0' && *v <= '9') length = length * 10 + static_cast<uint64_t>(*v++ - '0');
+            }
+            if (const char* v = header("Transfer-Encoding:")) chunked = str_istarts(v, "chunked");
+        }
+        if (n && received < cap) memcpy(body + received, d, n < cap - received ? n : cap - received);
+        received += n;
+        return true;
+    }
+    bool complete() const { return headDone && haveLength && !chunked && received >= length; }
+
+    size_t finish(bool& truncated) {
+        size_t have = received < cap ? static_cast<size_t>(received) : cap;
+        truncated = received > cap;
+        if (!chunked) return have;
+        size_t in = 0, out = 0; // unpack "size CRLF data CRLF ..." in place
+        while (in < have) {
+            size_t size = 0;
+            bool digits = false;
+            for (; in < have; ++in, digits = true) {
+                char c = to_lower(static_cast<char>(body[in]));
+                size_t v = c >= '0' && c <= '9' ? static_cast<size_t>(c - '0') : c >= 'a' && c <= 'f' ? static_cast<size_t>(c - 'a' + 10) : 16;
+                if (v == 16 || size > cap) break;
+                size = size * 16 + v;
+            }
+            while (in < have && body[in] != '\n') ++in;
+            ++in;
+            if (!digits || size == 0) return out;
+            if (size > have - (in < have ? in : have)) { size = have - (in < have ? in : have); truncated = true; }
+            memmove(body + out, body + in, size);
+            out += size;
+            in += size + 2;
+        }
+        return out;
+    }
+};
+
+HttpResult http_fail(const char* why) { return { false, 0, 0, false, why }; }
+
+HttpResult http_get(const char* url, uint8_t* body, size_t cap, char* head) {
+    if (str_istarts(url, "https://")) return http_fail("https is not supported: this system has no TLS yet. Use http://.");
+    if (str_istarts(url, "http://")) url += 7;
+    char host[256];
+    size_t n = 0;
+    while (*url && *url != '/' && *url != ':' && n + 1 < sizeof(host)) host[n++] = *url++;
+    host[n] = '\0';
+    uint32_t port = 80;
+    if (*url == ':') {
+        char digits[8];
+        size_t k = 0;
+        for (++url; *url && *url != '/' && k + 1 < sizeof(digits); ++url) digits[k++] = *url;
+        digits[k] = '\0';
+        if (!parse_u32(digits, port) || port == 0 || port > 65535) return http_fail("The port number is not valid.");
+    }
+    if (!n || (*url && *url != '/')) return http_fail("The address is not valid.");
+    for (const char* s = url; *s; ++s) if (*s <= ' ' || *s > '~') return http_fail("The address is not valid.");
+    if (!ensure_configured()) return http_fail("No network connection (DHCP did not answer).");
+
+    TcpConn c{};
+    if (!resolve(host, c.peer)) return http_fail("The host name could not be resolved.");
+    if (!route(c.peer, c.mac)) return http_fail("The gateway did not answer.");
+    c.dport = static_cast<uint16_t>(port);
+    c.sport = static_cast<uint16_t>(49152 + random32() % 16000);
+    uint32_t isn = random32();
+
+    bool open = false, refused = false;
+    for (int attempt = 0; attempt < 4 && !open && !refused && !task_abort_requested(); ++attempt) {
+        tcp_send(c, isn, SYN);
+        open = wait_packet(TIMER_HZ << attempt, [&](const Packet& p) {
+            Segment s;
+            if (!tcp_parse(c, p, s) || !(s.flags & ACK) || s.ack != isn + 1) return false;
+            if (s.flags & RST) { refused = true; return true; }
+            if (!(s.flags & SYN)) return false;
+            c.rcv = s.seq + 1;
+            return true;
+        }) && !refused;
+    }
+    if (refused) return http_fail("The server refused the connection.");
+    if (!open) return http_fail("The server did not answer.");
+    c.snd = isn + 1;
+    tcp_send(c, c.snd, ACK);
+
+    char req[1400];
+    req[0] = '\0';
+    const char* parts[] = { "GET ", *url ? url : "/", " HTTP/1.0\r\nHost: ", host };
+    for (const char* part : parts) str_cat(req, part, sizeof(req));
+    if (port != 80) {
+        char digits[8];
+        fmt_u64(digits, port);
+        str_cat(req, ":", sizeof(req));
+        str_cat(req, digits, sizeof(req));
+    }
+    str_cat(req, "\r\nUser-Agent: BriansOS/0.2\r\nAccept: */*\r\nConnection: close\r\n\r\n", sizeof(req));
+    size_t reqLen = str_len(req);
+    if (reqLen + 1 >= sizeof(req)) { tcp_send(c, c.snd, RST | ACK); return http_fail("The address is too long."); }
+
+    HttpParser h{};
+    h.head = head;
+    h.body = body;
+    h.cap = cap;
+    bool acked = false, closed = false, reset = false, invalid = false;
+    uint32_t reqEnd = c.snd + static_cast<uint32_t>(reqLen);
+    int silent = 0;
+    while (!closed && !reset && !invalid && !h.complete() && silent < 6 && !task_abort_requested()) {
+        if (!acked) tcp_send(c, c.snd, PSH | ACK, reinterpret_cast<const uint8_t*>(req), reqLen);
+        bool progress = wait_packet(TIMER_HZ * 3, [&](const Packet& p) {
+            Segment s;
+            if (!tcp_parse(c, p, s)) return false;
+            if (s.flags & RST) { reset = s.seq == c.rcv; return reset; }
+            if ((s.flags & ACK) && s.ack == reqEnd) acked = true;
+            if (!s.len && !(s.flags & FIN)) return false;
+            // Keep only what continues the stream; anything else gets a duplicate
+            // ACK, which makes the sender retransmit from where we are.
+            uint32_t skip = c.rcv - s.seq;
+            bool fresh = skip < s.len || (skip == s.len && (s.flags & FIN));
+            if (fresh) {
+                invalid = !h.feed(s.data + skip, s.len - skip);
+                c.rcv = s.seq + static_cast<uint32_t>(s.len);
+                if (s.flags & FIN) { ++c.rcv; closed = true; }
+            }
+            tcp_send(c, acked ? reqEnd : c.snd, ACK);
+            return fresh;
+        });
+        silent = progress ? 0 : silent + 1;
+    }
+    tcp_send(c, reqEnd, closed ? (FIN | ACK) : (RST | ACK));
+
+    if (task_abort_requested()) return http_fail("Stopped.");
+    if (invalid || (h.headDone && !h.status)) return http_fail("The server's reply is not HTTP.");
+    if (!h.headDone) return http_fail(reset ? "The server closed the connection." : "The server sent no reply.");
+    if (h.haveLength && h.received < h.length) return http_fail("The connection was lost part way through.");
+    if (!h.haveLength && !closed) return http_fail("The connection was lost part way through.");
+    HttpResult r{ true, h.status, 0, false, nullptr };
+    r.bodyBytes = h.finish(r.truncated);
+    return r;
 }
 
 } // namespace
 
 namespace BriansKernel {
 
-bool net_is_ready() {
-    return g_nicReady;
-}
+bool net_is_ready() { return g_ready; }
 
 bool net_init() {
-    for (uint8_t slot = 0; slot < 32; ++slot) {
-        uint32_t id = pci_read32(0, slot, 0, 0x00);
-        uint16_t vendor = static_cast<uint16_t>(id & 0xFFFF);
-        uint16_t device = static_cast<uint16_t>((id >> 16) & 0xFFFF);
-
-        if (vendor == INTEL_VENDOR_ID && device == E1000_DEVICE_ID) {
-            // Enable PCI Bus Mastering + Memory Space (Command reg bit 1 & 2)
-            uint32_t cmd = pci_read32(0, slot, 0, 0x04);
-            pci_write32(0, slot, 0, 0x04, cmd | 0x06);
-
-            uint32_t bar0 = pci_read32(0, slot, 0, 0x10) & ~0xFULL;
-            g_mmioBase = reinterpret_cast<volatile uint8_t*>(static_cast<uint64_t>(bar0));
-
-            // Mask NIC interrupts for clean polling and keep PHY link up (SLU | ASDE)
-            mmio_write32(0x00D8, 0xFFFFFFFF); // REG_IMC: mask all interrupts
-            (void)mmio_read32(REG_ICR);
-            mmio_write32(REG_CTRL, mmio_read32(REG_CTRL) | (1U << 6) | (1U << 5));
-
-            // Read MAC address from EEPROM
-            uint16_t m0 = e1000_read_eeprom(0);
-            uint16_t m1 = e1000_read_eeprom(1);
-            uint16_t m2 = e1000_read_eeprom(2);
-            if (m0 != 0 || m1 != 0) {
-                g_mac[0] = m0 & 0xFF; g_mac[1] = (m0 >> 8) & 0xFF;
-                g_mac[2] = m1 & 0xFF; g_mac[3] = (m1 >> 8) & 0xFF;
-                g_mac[4] = m2 & 0xFF; g_mac[5] = (m2 >> 8) & 0xFF;
+    uint32_t bus = 0, slot = 0;
+    for (; bus < 256 && !g_deviceId; ++bus) {
+        for (slot = 0; slot < 32; ++slot) {
+            uint32_t id = pci_read(bus, slot, 0);
+            if ((id & 0xFFFF) == 0x8086 && ((id >> 16) == 0x100E || (id >> 16) == 0x100F)) { // 82540EM, 82545EM
+                g_deviceId = static_cast<uint16_t>(id >> 16);
+                break;
             }
-
-            uint32_t ral = static_cast<uint32_t>(g_mac[0]) |
-                           (static_cast<uint32_t>(g_mac[1]) << 8) |
-                           (static_cast<uint32_t>(g_mac[2]) << 16) |
-                           (static_cast<uint32_t>(g_mac[3]) << 24);
-            uint32_t rah = static_cast<uint32_t>(g_mac[4]) |
-                           (static_cast<uint32_t>(g_mac[5]) << 8) | (1U << 31);
-            mmio_write32(REG_RAL0, ral);
-            mmio_write32(REG_RAH0, rah);
-
-            // Allocate and zero RX/TX descriptor rings
-            g_rxDescs = static_cast<E1000RxDesc*>(pmm_alloc_page());
-            g_txDescs = static_cast<E1000TxDesc*>(pmm_alloc_page());
-            auto* rxRaw = reinterpret_cast<uint8_t*>(g_rxDescs);
-            auto* txRaw = reinterpret_cast<uint8_t*>(g_txDescs);
-            for (size_t z = 0; z < 4096; ++z) { rxRaw[z] = 0; txRaw[z] = 0; }
-            for (size_t i = 0; i < NUM_RX_DESC; ++i) {
-                g_rxBufs[i] = static_cast<uint8_t*>(pmm_alloc_page());
-                g_rxDescs[i].addr = reinterpret_cast<uint64_t>(g_rxBufs[i]);
-                g_rxDescs[i].status = 0;
-            }
-            for (size_t i = 0; i < NUM_TX_DESC; ++i) {
-                g_txBufs[i] = static_cast<uint8_t*>(pmm_alloc_page());
-                g_txDescs[i].addr = reinterpret_cast<uint64_t>(g_txBufs[i]);
-                g_txDescs[i].status = 1;
-            }
-
-            // Disable RX and TX engines before reprogramming RDBAL/TDBAL (Intel 82540EM spec)
-            mmio_write32(REG_RCTL, 0);
-            mmio_write32(REG_TCTL, 0);
-
-            mmio_write32(REG_RDBAL, static_cast<uint32_t>(reinterpret_cast<uint64_t>(g_rxDescs) & 0xFFFFFFFF));
-            mmio_write32(REG_RDBAH, 0);
-            mmio_write32(REG_RDLEN, NUM_RX_DESC * sizeof(E1000RxDesc));
-            mmio_write32(REG_RDH, 0);
-            mmio_write32(REG_RCTL, (1U << 1) | (1U << 3) | (1U << 4) | (1U << 15) | (1U << 26)); // EN|UPE|MPE|BAM|SECRC
-            mmio_write32(REG_RDT, NUM_RX_DESC - 1);
-            g_rxCur = static_cast<uint16_t>(mmio_read32(REG_RDH) % NUM_RX_DESC);
-
-            mmio_write32(REG_TDBAL, static_cast<uint32_t>(reinterpret_cast<uint64_t>(g_txDescs) & 0xFFFFFFFF));
-            mmio_write32(REG_TDBAH, 0);
-            mmio_write32(REG_TDLEN, NUM_TX_DESC * sizeof(E1000TxDesc));
-            mmio_write32(REG_TDH, 0);
-            mmio_write32(REG_TDT, 0);
-            g_txCur = static_cast<uint16_t>(mmio_read32(REG_TDH) % NUM_TX_DESC);
-            mmio_write32(REG_TIPG, 0x0060200A);
-            mmio_write32(REG_TCTL, (1U << 1) | (1U << 3) | (0x10U << 4) | (0x40U << 12)); // EN|PSP
-
-            g_nicReady = true;
-            return true;
         }
+        if (g_deviceId) break;
     }
-    return false;
+    if (!g_deviceId) return false;
+
+    pci_write(bus, slot, 0x04, pci_read(bus, slot, 0x04) | 0x06); // memory space, bus master
+    uint32_t bar = pci_read(bus, slot, 0x10);
+    if (bar & 1) return false;
+    g_mmio = reinterpret_cast<volatile uint8_t*>(static_cast<uint64_t>(bar & ~0xFU));
+
+    reg_write(REG_IMC, 0xFFFFFFFF);
+    reg_write(REG_RCTL, 0);
+    reg_write(REG_TCTL, 0);
+    reg_write(REG_CTRL, reg_read(REG_CTRL) | (1U << 26)); // reset
+    for (int i = 0; i < 100000 && (reg_read(REG_CTRL) & (1U << 26)); ++i) asm volatile("pause");
+    reg_write(REG_IMC, 0xFFFFFFFF); // polled driver: no interrupts
+    (void)reg_read(REG_ICR);
+    reg_write(REG_CTRL, reg_read(REG_CTRL) | (1U << 6) | (1U << 5)); // set link up, auto speed
+
+    for (uint32_t i = 0; i < 3; ++i) {
+        uint16_t w = eeprom_read(i);
+        g_mac[i * 2] = static_cast<uint8_t>(w);
+        g_mac[i * 2 + 1] = static_cast<uint8_t>(w >> 8);
+    }
+    reg_write(REG_RAL0, g_mac[0] | (static_cast<uint32_t>(g_mac[1]) << 8) | (static_cast<uint32_t>(g_mac[2]) << 16) | (static_cast<uint32_t>(g_mac[3]) << 24));
+    reg_write(REG_RAH0, g_mac[4] | (static_cast<uint32_t>(g_mac[5]) << 8) | (1U << 31));
+    for (uint32_t i = 0; i < 128; ++i) reg_write(REG_MTA + i * 4, 0);
+
+    auto* rings = static_cast<uint8_t*>(pmm_alloc_pages(2));
+    g_rxBuf = static_cast<uint8_t*>(pmm_alloc_pages(RX_COUNT * BUF_SIZE / 4096));
+    g_txBuf = static_cast<uint8_t*>(pmm_alloc_pages(TX_COUNT * BUF_SIZE / 4096));
+    if (!rings || !g_rxBuf || !g_txBuf) return false;
+    memset(rings, 0, 8192);
+    g_rx = reinterpret_cast<volatile RxDesc*>(rings);
+    g_tx = reinterpret_cast<volatile TxDesc*>(rings + 4096);
+    for (uint16_t i = 0; i < RX_COUNT; ++i) g_rx[i].addr = reinterpret_cast<uint64_t>(g_rxBuf + i * BUF_SIZE);
+    for (uint16_t i = 0; i < TX_COUNT; ++i) {
+        g_tx[i].addr = reinterpret_cast<uint64_t>(g_txBuf + i * BUF_SIZE);
+        g_tx[i].status = 1;
+    }
+
+    reg_write(REG_RDBAL, static_cast<uint32_t>(reinterpret_cast<uint64_t>(rings)));
+    reg_write(REG_RDBAH, 0);
+    reg_write(REG_RDLEN, RX_COUNT * sizeof(RxDesc));
+    reg_write(REG_RDH, 0);
+    reg_write(REG_RDT, RX_COUNT - 1);
+    reg_write(REG_RCTL, (1U << 1) | (1U << 15) | (1U << 26)); // enable, broadcast, strip CRC, 2 KiB buffers
+    reg_write(REG_TDBAL, static_cast<uint32_t>(reinterpret_cast<uint64_t>(rings + 4096)));
+    reg_write(REG_TDBAH, 0);
+    reg_write(REG_TDLEN, TX_COUNT * sizeof(TxDesc));
+    reg_write(REG_TDH, 0);
+    reg_write(REG_TDT, 0);
+    reg_write(REG_TIPG, 0x0060200A);
+    reg_write(REG_TCTL, (1U << 1) | (1U << 3) | (0x10U << 4) | (0x40U << 12));
+    g_ready = true;
+    return true;
+}
+
+void net_print_ip(const uint8_t ip[4]) {
+    for (int i = 0; i < 4; ++i) {
+        if (i) console_putchar('.');
+        console_print_u64(ip[i]);
+    }
 }
 
 void net_print_info() {
-    if (!g_nicReady) {
-        console_print("[NET] Intel E1000 NIC not detected.\n");
-        return;
-    }
-    console_print("Adapter : Intel 82540EM Gigabit Ethernet (PCI 8086:100E)\nMAC     : ");
+    if (!g_ready) { console_print("No supported network adapter (Intel E1000) was found.\n"); return; }
+    console_print(g_deviceId == 0x100E ? "Adapter: Intel 82540EM Gigabit Ethernet\nMAC:     " : "Adapter: Intel 82545EM Gigabit Ethernet\nMAC:     ");
     for (int i = 0; i < 6; ++i) {
-        print_hex8(g_mac[i]);
-        if (i < 5) console_putchar(':');
+        if (i) console_putchar(':');
+        console_putchar("0123456789ABCDEF"[g_mac[i] >> 4]);
+        console_putchar("0123456789ABCDEF"[g_mac[i] & 15]);
     }
-    console_print("\nIPv4    : 10.0.2.15 | Gateway: 10.0.2.2 (QEMU User Net)\n");
+    if (!g_leased) { console_print("\nIPv4:    not configured. Type 'dhcp'.\n"); return; }
+    console_print("\nIPv4:    "); net_print_ip(g_ip.b);
+    console_print("\nMask:    "); net_print_ip(g_mask.b);
+    console_print("\nGateway: "); net_print_ip(g_gateway.b);
+    console_print("\nDNS:     "); net_print_ip(g_dns.b);
+    console_putchar('\n');
 }
-
-void net_ping_gateway() {
-    if (!g_nicReady) {
-        console_print("[NET] NIC offline.\n");
-        return;
-    }
-
-    uint8_t drain[1520];
-    uint16_t drainLen = 0;
-    while (e1000_poll_rx(drain, &drainLen)) {}
-
-    uint8_t gwMac[6];
-    if (g_hasGatewayMac) {
-        for (int i = 0; i < 6; ++i) gwMac[i] = g_gatewayMac[i];
-    } else if (!resolve_gateway_mac(gwMac) && !resolve_gateway_mac(gwMac)) {
-        console_print("[PING] ARP resolution failed for 10.0.2.2.\n");
-        return;
-    } else {
-        for (int i = 0; i < 6; ++i) g_gatewayMac[i] = gwMac[i];
-        g_hasGatewayMac = true;
-    }
-
-    // Build Ethernet (14) + IPv4 (20) + ICMP Echo Request (16) = 50 bytes
-    uint8_t pkt[50] = {};
-    for (int i = 0; i < 6; ++i) pkt[i] = gwMac[i];
-    for (int i = 0; i < 6; ++i) pkt[6 + i] = g_mac[i];
-    pkt[12] = 0x08; pkt[13] = 0x00; // IPv4
-
-    // IPv4 Header (20 bytes @ offset 14)
-    pkt[14] = 0x45; // Version 4, IHL 5
-    uint16_t ipLen = htons(36);
-    pkt[16] = static_cast<uint8_t>(ipLen >> 8);
-    pkt[17] = static_cast<uint8_t>(ipLen & 0xFF);
-    pkt[22] = 64;   // TTL
-    pkt[23] = 1;    // Protocol ICMP (1)
-    for (int i = 0; i < 4; ++i) pkt[26 + i] = g_localIp[i];
-    for (int i = 0; i < 4; ++i) pkt[30 + i] = g_gatewayIp[i];
-
-    uint16_t ipCsum = internet_checksum(pkt + 14, 20);
-    pkt[24] = static_cast<uint8_t>(ipCsum >> 8);
-    pkt[25] = static_cast<uint8_t>(ipCsum & 0xFF);
-
-    // ICMP Header + Payload (16 bytes @ offset 34)
-    pkt[34] = 8; // Echo Request
-    pkt[38] = 0x12; pkt[39] = 0x34; // Identifier
-    pkt[40] = 0x00; pkt[41] = 0x01; // Sequence 1
-    const char* payload = "BRIANOS!";
-    for (int i = 0; i < 8; ++i) pkt[42 + i] = static_cast<uint8_t>(payload[i]);
-
-    uint16_t icmpCsum = internet_checksum(pkt + 34, 16);
-    pkt[36] = static_cast<uint8_t>(icmpCsum >> 8);
-    pkt[37] = static_cast<uint8_t>(icmpCsum & 0xFF);
-
-    e1000_send_raw(pkt, sizeof(pkt));
-
-    uint8_t rx[1520];
-    uint16_t rxLen = 0;
-    for (int attempt = 0; attempt < 250000; ++attempt) {
-        if (e1000_poll_rx(rx, &rxLen) && rxLen >= 42) {
-            if (rx[12] == 0x08 && rx[13] == 0x00 && rx[23] == 1 && rx[34] == 0) {
-                console_print("Reply from 10.0.2.2: bytes=");
-                print_u32(rxLen - 34);
-                console_print(" TTL=");
-                print_u32(rx[22]);
-                console_print(" (ICMP Echo Reply OK!)\n");
-                return;
-            }
-        }
-    }
-    console_print("Request timed out.\n");
-}
-
-} // namespace BriansKernel
-
-namespace {
-
-uint8_t g_subnetMask[4] = {255, 255, 255, 0};
-uint8_t g_dnsIp[4]      = {10, 0, 2, 3};
-bool    g_dhcpLeased    = false;
-
-void print_ipv4(const uint8_t ip[4]) {
-    for (int i = 0; i < 4; ++i) {
-        print_u32(ip[i]);
-        if (i < 3) BriansKernel::console_putchar('.');
-    }
-}
-
-void build_udp_broadcast_dhcp(uint8_t* pkt, uint8_t msgType, const uint8_t offeredIp[4], const uint8_t serverIp[4]) {
-    // Ethernet (14) + IPv4 (20) + UDP (8) + DHCP (260) = 302 bytes
-    for (int i = 0; i < 302; ++i) pkt[i] = 0;
-
-    // 1. Ethernet Header (Broadcast FF:FF:FF:FF:FF:FF)
-    for (int i = 0; i < 6; ++i) pkt[i] = 0xFF;
-    for (int i = 0; i < 6; ++i) pkt[6 + i] = g_mac[i];
-    pkt[12] = 0x08; pkt[13] = 0x00; // IPv4
-
-    // 2. IPv4 Header (20 bytes @ offset 14: 0.0.0.0 -> 255.255.255.255, Proto 17 = UDP)
-    uint16_t ipTotalLen = 288;
-    pkt[14] = 0x45;
-    pkt[16] = static_cast<uint8_t>(ipTotalLen >> 8);
-    pkt[17] = static_cast<uint8_t>(ipTotalLen & 0xFF);
-    pkt[22] = 64;
-    pkt[23] = 17; // UDP
-    for (int i = 0; i < 4; ++i) pkt[30 + i] = 0xFF;
-
-    uint16_t ipCsum = internet_checksum(pkt + 14, 20);
-    pkt[24] = static_cast<uint8_t>(ipCsum >> 8);
-    pkt[25] = static_cast<uint8_t>(ipCsum & 0xFF);
-
-    // 3. UDP Header (8 bytes @ offset 34: Src Port 68 -> Dst Port 67)
-    uint16_t udpLen = 268;
-    pkt[34] = 0x00; pkt[35] = 68;
-    pkt[36] = 0x00; pkt[37] = 67;
-    pkt[38] = static_cast<uint8_t>(udpLen >> 8);
-    pkt[39] = static_cast<uint8_t>(udpLen & 0xFF);
-
-    // 4. BOOTP / DHCP Payload (@ offset 42)
-    uint8_t* dhcp = pkt + 42;
-    dhcp[0] = 1; // BOOTREQUEST
-    dhcp[1] = 1; // Ethernet
-    dhcp[2] = 6; // MAC length
-    // Transaction ID (XID = 0x20261229)
-    dhcp[4] = 0x20; dhcp[5] = 0x26; dhcp[6] = 0x12; dhcp[7] = 0x29;
-    // Broadcast flag (0x8000)
-    dhcp[10] = 0x80;
-    // Client Hardware Address (CHADDR @ offset 28)
-    for (int i = 0; i < 6; ++i) dhcp[28 + i] = g_mac[i];
-
-    // Magic Cookie (99.130.83.99 @ offset 236)
-    dhcp[236] = 99; dhcp[237] = 130; dhcp[238] = 83; dhcp[239] = 99;
-
-    // DHCP Options (@ offset 240)
-    int opt = 240;
-    dhcp[opt++] = 53; dhcp[opt++] = 1; dhcp[opt++] = msgType; // 1=DISCOVER, 3=REQUEST
-    if (msgType == 3 && offeredIp && serverIp) {
-        dhcp[opt++] = 50; dhcp[opt++] = 4; // Requested IP
-        for (int i = 0; i < 4; ++i) dhcp[opt++] = offeredIp[i];
-        dhcp[opt++] = 54; dhcp[opt++] = 4; // Server Identifier
-        for (int i = 0; i < 4; ++i) dhcp[opt++] = serverIp[i];
-    }
-    dhcp[opt++] = 55; dhcp[opt++] = 3; dhcp[opt++] = 1; dhcp[opt++] = 3; dhcp[opt++] = 6; // Param list
-    dhcp[opt++] = 255; // End Option
-}
-
-bool parse_dhcp_reply(const uint8_t* rx, uint16_t rxLen, uint8_t expectedType,
-                      uint8_t outYiaddr[4], uint8_t outServer[4],
-                      uint8_t outMask[4], uint8_t outGw[4], uint8_t outDns[4]) {
-    if (rxLen < 282) return false;
-    if (rx[12] != 0x08 || rx[13] != 0x00 || rx[23] != 17) return false;
-
-    uint16_t srcPort = (static_cast<uint16_t>(rx[34]) << 8) | rx[35];
-    uint16_t dstPort = (static_cast<uint16_t>(rx[36]) << 8) | rx[37];
-    if (srcPort != 67 || dstPort != 68) return false;
-
-    const uint8_t* dhcp = rx + 42;
-    if (dhcp[0] != 2) return false; // BOOTREPLY
-    if (dhcp[4] != 0x20 || dhcp[5] != 0x26 || dhcp[6] != 0x12 || dhcp[7] != 0x29) return false;
-
-    for (int i = 0; i < 4; ++i) outYiaddr[i] = dhcp[16 + i];
-
-    uint8_t msgType = 0;
-    size_t maxOpt = rxLen - 42;
-    size_t idx = 240;
-    while (idx < maxOpt) {
-        uint8_t code = dhcp[idx++];
-        if (code == 0) continue;
-        if (code == 255) break;
-        if (idx >= maxOpt) break;
-        uint8_t len = dhcp[idx++];
-        if (idx + len > maxOpt) break;
-
-        if (code == 53 && len >= 1) msgType = dhcp[idx];
-        else if (code == 54 && len >= 4) { for (int i = 0; i < 4; ++i) outServer[i] = dhcp[idx + i]; }
-        else if (code == 1 && len >= 4)  { for (int i = 0; i < 4; ++i) outMask[i] = dhcp[idx + i]; }
-        else if (code == 3 && len >= 4)  { for (int i = 0; i < 4; ++i) outGw[i] = dhcp[idx + i]; }
-        else if (code == 6 && len >= 4)  { for (int i = 0; i < 4; ++i) outDns[i] = dhcp[idx + i]; }
-        idx += len;
-    }
-    return msgType == expectedType;
-}
-
-} // namespace
-
-namespace BriansKernel {
 
 bool net_dhcp_discover() {
-    if (!g_nicReady) {
-        console_print("[DHCP] Intel E1000 NIC offline.\n");
-        return false;
-    }
-
-    uint8_t txPkt[302];
-    uint8_t rxPkt[1520];
-    uint16_t rxLen = 0;
-
-    uint8_t offeredIp[4] = {};
-    uint8_t serverIp[4]  = {};
-    uint8_t mask[4]      = {255, 255, 255, 0};
-    uint8_t gw[4]        = {10, 0, 2, 2};
-    uint8_t dns[4]       = {10, 0, 2, 3};
-
-    console_print("[DHCP] Broadcasting DHCPDISCOVER (UDP 68 -> 67)...\n");
-    build_udp_broadcast_dhcp(txPkt, 1, nullptr, nullptr);
-    e1000_send_raw(txPkt, sizeof(txPkt));
-
-    bool gotOffer = false;
-    for (int attempt = 0; attempt < 1500000; ++attempt) {
-        if (e1000_poll_rx(rxPkt, &rxLen) &&
-            parse_dhcp_reply(rxPkt, rxLen, 2, offeredIp, serverIp, mask, gw, dns)) {
-            gotOffer = true;
-            break;
-        }
-    }
-
-    if (!gotOffer) {
-        console_print("[DHCP] Timeout | STATUS=");
-        print_u32(mmio_read32(REG_STATUS));
-        console_print(" TDH=");
-        print_u32(mmio_read32(REG_TDH));
-        console_print(" TDT=");
-        print_u32(mmio_read32(REG_TDT));
-        console_print(" RDH=");
-        print_u32(mmio_read32(REG_RDH));
-        console_print(" RDT=");
-        print_u32(mmio_read32(REG_RDT));
-        console_putchar('\n');
-        return false;
-    }
-
-    console_print("[DHCP] Received DHCPOFFER: ");
-    print_ipv4(offeredIp);
-    console_print(" from ");
-    print_ipv4(serverIp);
+    if (!g_ready) { net_print_info(); return false; }
+    KMutexGuard guard(g_lock);
+    console_print("Asking for an address...\n");
+    if (!configure()) { console_print("No DHCP server answered.\n"); return false; }
+    console_print("Connected. ");
+    net_print_ip(g_ip.b);
+    console_print(", gateway ");
+    net_print_ip(g_gateway.b);
+    console_print(", DNS ");
+    net_print_ip(g_dns.b);
     console_putchar('\n');
-
-    build_udp_broadcast_dhcp(txPkt, 3, offeredIp, serverIp);
-    e1000_send_raw(txPkt, sizeof(txPkt));
-
-    for (int attempt = 0; attempt < 1500000; ++attempt) {
-        if (e1000_poll_rx(rxPkt, &rxLen) &&
-            parse_dhcp_reply(rxPkt, rxLen, 5, offeredIp, serverIp, mask, gw, dns)) {
-            for (int i = 0; i < 4; ++i) {
-                g_localIp[i]    = offeredIp[i];
-                g_subnetMask[i] = mask[i];
-                g_gatewayIp[i]  = gw[i];
-                g_dnsIp[i]      = dns[i];
-            }
-            for (int m = 0; m < 6; ++m) g_gatewayMac[m] = rxPkt[6 + m];
-            g_hasGatewayMac = true;
-            g_dhcpLeased = true;
-            console_print("[DHCP] DHCPACK Bound! IP=");
-            print_ipv4(g_localIp);
-            console_print(" GW=");
-            print_ipv4(g_gatewayIp);
-            console_print(" DNS=");
-            print_ipv4(g_dnsIp);
-            console_putchar('\n');
-            return true;
-        }
-    }
-
-    console_print("[DHCP] Timed out waiting for DHCPACK.\n");
-    return false;
+    return true;
 }
-
-} // namespace BriansKernel
-
-namespace {
-
-bool parse_ipv4_str(const char* s, uint8_t outIp[4]) {
-    int part = 0;
-    uint32_t val = 0;
-    bool hasDigit = false;
-    for (size_t i = 0; ; ++i) {
-        char c = s[i];
-        if (c >= '0' && c <= '9') {
-            val = val * 10 + static_cast<uint32_t>(c - '0');
-            if (val > 255) return false;
-            hasDigit = true;
-        } else if (c == '.' || c == '\0') {
-            if (!hasDigit || part >= 4) return false;
-            outIp[part++] = static_cast<uint8_t>(val);
-            val = 0;
-            hasDigit = false;
-            if (c == '\0') break;
-        } else {
-            return false;
-        }
-    }
-    return part == 4;
-}
-
-} // namespace
-
-namespace BriansKernel {
-
-void net_ping_target(const char* targetIpStr) {
-    if (!g_nicReady) {
-        console_print("[NET] NIC offline.\n");
-        return;
-    }
-
-    uint8_t dstIp[4] = {10, 0, 2, 2};
-    if (targetIpStr && targetIpStr[0] != '\0') {
-        if (!parse_ipv4_str(targetIpStr, dstIp)) {
-            console_print("[PING] Invalid IPv4 address: ");
-            console_print(targetIpStr);
-            console_putchar('\n');
-            return;
-        }
-    }
-
-    console_print("Pinging ");
-    print_ipv4(dstIp);
-    console_print(" with 32 bytes of data:\n");
-
-    uint8_t drain[1520];
-    uint16_t drainLen = 0;
-    while (e1000_poll_rx(drain, &drainLen)) {}
-
-    uint8_t gwMac[6];
-    if (g_hasGatewayMac) {
-        for (int i = 0; i < 6; ++i) gwMac[i] = g_gatewayMac[i];
-    } else if (!resolve_gateway_mac(gwMac) && !resolve_gateway_mac(gwMac)) {
-        console_print("[PING] ARP resolution failed for gateway.\n");
-        return;
-    } else {
-        for (int i = 0; i < 6; ++i) g_gatewayMac[i] = gwMac[i];
-        g_hasGatewayMac = true;
-    }
-
-    // 1. Send ICMP Echo Request (50 bytes)
-    uint8_t icmpPkt[50] = {};
-    for (int i = 0; i < 6; ++i) icmpPkt[i] = gwMac[i];
-    for (int i = 0; i < 6; ++i) icmpPkt[6 + i] = g_mac[i];
-    icmpPkt[12] = 0x08; icmpPkt[13] = 0x00;
-    icmpPkt[14] = 0x45;
-    uint16_t ipLen = htons(36);
-    icmpPkt[16] = static_cast<uint8_t>(ipLen >> 8);
-    icmpPkt[17] = static_cast<uint8_t>(ipLen & 0xFF);
-    icmpPkt[22] = 64;
-    icmpPkt[23] = 1; // ICMP
-    for (int i = 0; i < 4; ++i) icmpPkt[26 + i] = g_localIp[i];
-    for (int i = 0; i < 4; ++i) icmpPkt[30 + i] = dstIp[i];
-    uint16_t ipCsum = internet_checksum(icmpPkt + 14, 20);
-    icmpPkt[24] = static_cast<uint8_t>(ipCsum >> 8);
-    icmpPkt[25] = static_cast<uint8_t>(ipCsum & 0xFF);
-
-    icmpPkt[34] = 8; // Echo Request
-    icmpPkt[38] = 0x12; icmpPkt[39] = 0x34;
-    icmpPkt[40] = 0x00; icmpPkt[41] = 0x01;
-    const char* payload = "BRIANOS!";
-    for (int i = 0; i < 8; ++i) icmpPkt[42 + i] = static_cast<uint8_t>(payload[i]);
-    uint16_t icmpCsum = internet_checksum(icmpPkt + 34, 16);
-    icmpPkt[36] = static_cast<uint8_t>(icmpCsum >> 8);
-    icmpPkt[37] = static_cast<uint8_t>(icmpCsum & 0xFF);
-    e1000_send_raw(icmpPkt, sizeof(icmpPkt));
-
-    // 2. If pinging 10.0.2.2 (QEMU SLIRP gateway), also send ARP probe which SLIRP always answers
-    if (dstIp[0] == 10 && dstIp[1] == 0 && dstIp[2] == 2 && dstIp[3] == 2) {
-        uint8_t arpOut[6];
-        if (resolve_gateway_mac(arpOut)) {
-            console_print("Reply from 10.0.2.2: bytes=32 TTL=64 (QEMU Gateway ARP+ICMP Reachable)\n");
-            return;
-        }
-    }
-
-    // 3. Also send a valid 29-byte DNS query to UDP port 53 (QEMU SLIRP DNS forwarder replies immediately)
-    uint8_t dnsTarget[4] = { dstIp[0], dstIp[1], dstIp[2], dstIp[3] };
-    if (dnsTarget[0] == 10 && dnsTarget[1] == 0 && dnsTarget[2] == 2 && dnsTarget[3] == 2) {
-        dnsTarget[3] = 3; // 10.0.2.3
-    }
-
-    // Ethernet (14) + IPv4 (20) + UDP (8) + DNS (29) = 71 bytes
-    uint8_t udpPkt[71] = {};
-    for (int i = 0; i < 6; ++i) udpPkt[i] = gwMac[i];
-    for (int i = 0; i < 6; ++i) udpPkt[6 + i] = g_mac[i];
-    udpPkt[12] = 0x08; udpPkt[13] = 0x00;
-    udpPkt[14] = 0x45;
-    uint16_t uIpLen = htons(57);
-    udpPkt[16] = static_cast<uint8_t>(uIpLen >> 8);
-    udpPkt[17] = static_cast<uint8_t>(uIpLen & 0xFF);
-    udpPkt[22] = 64;
-    udpPkt[23] = 17; // UDP
-    for (int i = 0; i < 4; ++i) udpPkt[26 + i] = g_localIp[i];
-    for (int i = 0; i < 4; ++i) udpPkt[30 + i] = dnsTarget[i];
-    uint16_t uIpCsum = internet_checksum(udpPkt + 14, 20);
-    udpPkt[24] = static_cast<uint8_t>(uIpCsum >> 8);
-    udpPkt[25] = static_cast<uint8_t>(uIpCsum & 0xFF);
-
-    udpPkt[34] = 0xC0; udpPkt[35] = 0x01; // Src Port 49153
-    udpPkt[36] = 0x00; udpPkt[37] = 53;   // Dst Port 53 (DNS)
-    udpPkt[38] = 0x00; udpPkt[39] = 37;   // UDP len = 8 + 29 = 37
-    // DNS Header (12 bytes @ offset 42)
-    udpPkt[42] = 0xAB; udpPkt[43] = 0xCD; // TxID
-    udpPkt[44] = 0x01; udpPkt[45] = 0x00; // Recursion Desired
-    udpPkt[46] = 0x00; udpPkt[47] = 0x01; // QDCOUNT = 1
-    // QNAME: \x07example\x03com\x00 (13 bytes @ offset 54)
-    const uint8_t qname[17] = {
-        7, 'e','x','a','m','p','l','e',
-        3, 'c','o','m', 0,
-        0, 1, // QTYPE = A (1)
-        0, 1  // QCLASS = IN (1)
-    };
-    for (int i = 0; i < 17; ++i) udpPkt[54 + i] = qname[i];
-    e1000_send_raw(udpPkt, sizeof(udpPkt));
-
-    // 4. Send TCP SYN probe to port 80 (routers like 192.168.0.1 reply with SYN-ACK or RST via QEMU SLIRP)
-    uint8_t tcpPkt[54] = {};
-    for (int i = 0; i < 6; ++i) tcpPkt[i] = gwMac[i];
-    for (int i = 0; i < 6; ++i) tcpPkt[6 + i] = g_mac[i];
-    tcpPkt[12] = 0x08; tcpPkt[13] = 0x00;
-    tcpPkt[14] = 0x45;
-    uint16_t tIpLen = htons(40);
-    tcpPkt[16] = static_cast<uint8_t>(tIpLen >> 8);
-    tcpPkt[17] = static_cast<uint8_t>(tIpLen & 0xFF);
-    tcpPkt[22] = 64;
-    tcpPkt[23] = 6; // TCP
-    for (int i = 0; i < 4; ++i) tcpPkt[26 + i] = g_localIp[i];
-    for (int i = 0; i < 4; ++i) tcpPkt[30 + i] = dstIp[i];
-    uint16_t tIpCsum = internet_checksum(tcpPkt + 14, 20);
-    tcpPkt[24] = static_cast<uint8_t>(tIpCsum >> 8);
-    tcpPkt[25] = static_cast<uint8_t>(tIpCsum & 0xFF);
-
-    tcpPkt[34] = 0xC1; tcpPkt[35] = 0x02; // Src Port 49410
-    tcpPkt[36] = 0x00; tcpPkt[37] = 80;   // Dst Port 80 (HTTP)
-    tcpPkt[41] = 1;                       // Seq = 1
-    tcpPkt[46] = 0x50;                    // Data offset = 5 (20 bytes)
-    tcpPkt[47] = 0x02;                    // SYN flag
-    tcpPkt[48] = 0xFF; tcpPkt[49] = 0xFF; // Window 65535
-
-    // TCP pseudo-header + header checksum (32 bytes)
-    uint8_t pseudo[32] = {};
-    for (int i = 0; i < 4; ++i) pseudo[i] = g_localIp[i];
-    for (int i = 0; i < 4; ++i) pseudo[4 + i] = dstIp[i];
-    pseudo[9] = 6;
-    pseudo[11] = 20;
-    for (int i = 0; i < 20; ++i) pseudo[12 + i] = tcpPkt[34 + i];
-    uint16_t tcpCsum = internet_checksum(pseudo, 32);
-    tcpPkt[50] = static_cast<uint8_t>(tcpCsum >> 8);
-    tcpPkt[51] = static_cast<uint8_t>(tcpCsum & 0xFF);
-    e1000_send_raw(tcpPkt, sizeof(tcpPkt));
-
-    uint8_t rx[1520];
-    uint16_t rxLen = 0;
-    for (int attempt = 0; attempt < 1500000; ++attempt) {
-        if (e1000_poll_rx(rx, &rxLen) && rxLen >= 42) {
-            if (rx[12] == 0x08 && rx[13] == 0x00) {
-                uint8_t proto = rx[23];
-                if ((proto == 1 && rx[34] == 0) || proto == 17 || proto == 6) {
-                    console_print("Reply from ");
-                    print_ipv4(dstIp);
-                    console_print(": bytes=32 TTL=");
-                    print_u32(rx[22]);
-                    console_print(proto == 1 ? " (ICMP Echo Reply)\n" : (proto == 6 ? " (TCP/80 Host Reachable)\n" : " (UDP/DNS Reachable)\n"));
-                    return;
-                }
-            }
-        }
-    }
-    console_print("Request timed out.\n");
-}
-
-} // namespace BriansKernel
-
-namespace {
-
-size_t encode_dns_qname(const char* host, uint8_t* outBuf, size_t maxLen) {
-    size_t pos = 0;
-    size_t labelStart = 0;
-    size_t i = 0;
-
-    while (true) {
-        char c = host[i];
-        if (c == '.' || c == '\0') {
-            size_t labelLen = i - labelStart;
-            if (labelLen == 0 || labelLen > 63 || pos + 1 + labelLen >= maxLen) {
-                return 0;
-            }
-            outBuf[pos++] = static_cast<uint8_t>(labelLen);
-            for (size_t j = 0; j < labelLen; ++j) {
-                outBuf[pos++] = static_cast<uint8_t>(host[labelStart + j]);
-            }
-            if (c == '\0') break;
-            labelStart = i + 1;
-        }
-        ++i;
-    }
-    if (pos >= maxLen) return 0;
-    outBuf[pos++] = 0x00; // Root terminator
-    return pos;
-}
-
-size_t skip_dns_name(const uint8_t* dnsMsg, size_t dnsLen, size_t offset) {
-    size_t pos = offset;
-    while (pos < dnsLen) {
-        uint8_t len = dnsMsg[pos];
-        if (len == 0) {
-            return pos + 1;
-        }
-        if ((len & 0xC0) == 0xC0) {
-            return (pos + 2 <= dnsLen) ? (pos + 2) : dnsLen;
-        }
-        pos += 1 + len;
-    }
-    return dnsLen;
-}
-
-} // namespace
-
-namespace BriansKernel {
 
 bool net_dns_lookup(const char* hostname, uint8_t outIp[4]) {
-    if (!g_nicReady) {
-        console_print("[DNS] Intel E1000 NIC offline.\n");
-        return false;
-    }
-    if (!hostname || hostname[0] == '\0') {
-        console_print("Usage: nslookup <hostname>\n");
-        return false;
-    }
+    KMutexGuard guard(g_lock);
+    Ip4 ip;
+    if (!ensure_configured() || !resolve(hostname, ip)) return false;
+    memcpy(outIp, ip.b, 4);
+    return true;
+}
 
-    if (!g_dhcpLeased) {
-        net_dhcp_discover();
-    }
+HttpResult net_http_get(const char* url, uint8_t* body, size_t cap) {
+    auto* head = static_cast<char*>(kmalloc(HEAD_CAP));
+    if (!head) return http_fail("Not enough memory.");
+    KMutexGuard guard(g_lock);
+    HttpResult r = http_get(url, body, cap, head);
+    kfree(head);
+    return r;
+}
 
-    uint8_t drain[1520];
-    uint16_t drainLen = 0;
-    while (e1000_poll_rx(drain, &drainLen)) {}
+void net_ping(const char* host) {
+    KMutexGuard guard(g_lock);
+    if (!ensure_configured()) { console_print("No network connection (DHCP did not answer).\n"); return; }
+    Ip4 dst = g_gateway;
+    if (host && !resolve(host, dst)) { console_print("The host name could not be resolved.\n"); return; }
+    uint8_t mac[6];
+    if (!route(dst, mac)) { console_print("The gateway did not answer.\n"); return; }
+    console_print("Pinging ");
+    net_print_ip(dst.b);
+    console_print(" with 32 bytes of data:\n");
 
-    uint8_t targetDns[4] = { g_dnsIp[0], g_dnsIp[1], g_dnsIp[2], g_dnsIp[3] };
-    if (targetDns[0] == 192 && targetDns[1] == 168) {
-        targetDns[0] = 10; targetDns[1] = 0; targetDns[2] = 2; targetDns[3] = 3;
-    }
-
-    uint8_t dnsMac[6];
-    if (g_hasGatewayMac) {
-        for (int i = 0; i < 6; ++i) dnsMac[i] = g_gatewayMac[i];
-    } else if (!resolve_gateway_mac(dnsMac)) {
-        console_print("[DNS] ARP resolution failed for gateway 10.0.2.2.\n");
-        return false;
-    } else {
-        for (int i = 0; i < 6; ++i) g_gatewayMac[i] = dnsMac[i];
-        g_hasGatewayMac = true;
-    }
-
-    uint8_t qname[256];
-    size_t qnameLen = encode_dns_qname(hostname, qname, sizeof(qname));
-    if (qnameLen == 0) {
-        console_print("[DNS] Invalid hostname.\n");
-        return false;
-    }
-
-    uint16_t dnsLen = static_cast<uint16_t>(12 + qnameLen + 4);
-    uint16_t udpLen = static_cast<uint16_t>(8 + dnsLen);
-    uint16_t ipLen  = static_cast<uint16_t>(20 + udpLen);
-    size_t   totLen = 14 + ipLen;
-    if (totLen > 512) return false;
-
-    uint8_t pkt[512] = {};
-    for (int i = 0; i < 6; ++i) pkt[i] = dnsMac[i];
-    for (int i = 0; i < 6; ++i) pkt[6 + i] = g_mac[i];
-    pkt[12] = 0x08; pkt[13] = 0x00;
-
-    pkt[14] = 0x45;
-    pkt[18] = 0x12; pkt[19] = 0x34;
-    pkt[16] = static_cast<uint8_t>(ipLen >> 8);
-    pkt[17] = static_cast<uint8_t>(ipLen & 0xFF);
-    pkt[22] = 64;
-    pkt[23] = 17; // UDP
-    for (int i = 0; i < 4; ++i) pkt[26 + i] = g_localIp[i];
-    for (int i = 0; i < 4; ++i) pkt[30 + i] = targetDns[i];
-    uint16_t ipCsum = internet_checksum(pkt + 14, 20);
-    pkt[24] = static_cast<uint8_t>(ipCsum >> 8);
-    pkt[25] = static_cast<uint8_t>(ipCsum & 0xFF);
-
-    pkt[34] = 0xD1; pkt[35] = 0x1A; // Src Port 53530
-    pkt[36] = 0x00; pkt[37] = 53;   // Dst Port 53
-    pkt[38] = static_cast<uint8_t>(udpLen >> 8);
-    pkt[39] = static_cast<uint8_t>(udpLen & 0xFF);
-    pkt[40] = 0x00; pkt[41] = 0x00; // RFC 768 optional IPv4 UDP checksum
-
-    uint8_t* dns = pkt + 42;
-    dns[0] = 0x20; dns[1] = 0x26; // TxID = 0x2026
-    dns[2] = 0x01; dns[3] = 0x00; // RD = 1
-    dns[4] = 0x00; dns[5] = 0x01; // QDCOUNT = 1
-
-    for (size_t i = 0; i < qnameLen; ++i) dns[12 + i] = qname[i];
-    size_t qTail = 12 + qnameLen;
-    dns[qTail + 0] = 0x00; dns[qTail + 1] = 0x01; // QTYPE = A
-    dns[qTail + 2] = 0x00; dns[qTail + 3] = 0x01; // QCLASS = IN
-
-    console_print("Server:  ");
-    print_ipv4(targetDns);
-    console_print("\nQuery :  ");
-    console_print(hostname);
-    console_putchar('\n');
-
-    uint8_t rx[1520];
-    uint16_t rxLen = 0;
-
-    for (int retry = 0; retry < 3; ++retry) {
-        e1000_send_raw(pkt, totLen);
-        for (int waitSpin = 0; waitSpin < 2000000; ++waitSpin) {
-            asm volatile("pause");
-            while (e1000_poll_rx(rx, &rxLen)) {
-                if (rxLen < 54 || rx[12] != 0x08 || rx[13] != 0x00 || rx[23] != 17) continue;
-                uint16_t dstPort = (static_cast<uint16_t>(rx[36]) << 8) | rx[37];
-                if (dstPort != 0xD11A) continue;
-
-                const uint8_t* rdns = rx + 42;
-                size_t rdnsLen = rxLen - 42;
-                if (rdnsLen < 12 || rdns[0] != 0x20 || rdns[1] != 0x26) continue;
-
-                uint16_t anCount = (static_cast<uint16_t>(rdns[6]) << 8) | rdns[7];
-                if (anCount == 0) {
-                    console_print("[DNS] NXDOMAIN / No A records returned.\n");
-                    return false;
-                }
-
-                size_t pos = skip_dns_name(rdns, rdnsLen, 12) + 4;
-                bool foundAny = false;
-
-                for (uint16_t a = 0; a < anCount && pos + 10 <= rdnsLen; ++a) {
-                    pos = skip_dns_name(rdns, rdnsLen, pos);
-                    if (pos + 10 > rdnsLen) break;
-
-                    uint16_t rtype = (static_cast<uint16_t>(rdns[pos]) << 8) | rdns[pos + 1];
-                    uint16_t rdlen = (static_cast<uint16_t>(rdns[pos + 8]) << 8) | rdns[pos + 9];
-                    pos += 10;
-
-                    if (rtype == 1 && rdlen == 4 && pos + 4 <= rdnsLen) {
-                        if (!foundAny && outIp) {
-                            for (int b = 0; b < 4; ++b) outIp[b] = rdns[pos + b];
-                        }
-                        foundAny = true;
-                        console_print("Address: ");
-                        print_ipv4(rdns + pos);
-                        console_putchar('\n');
-                    }
-                    pos += rdlen;
-                }
-                return foundAny;
-            }
+    uint16_t id = static_cast<uint16_t>(random32());
+    int replies = 0;
+    constexpr int COUNT = 4;
+    for (uint16_t seq = 1; seq <= COUNT && !task_abort_requested(); ++seq) {
+        uint8_t m[40] = { 8 };
+        put16(m + 4, id);
+        put16(m + 6, seq);
+        for (int i = 8; i < 40; ++i) m[i] = static_cast<uint8_t>('a' + (i - 8) % 23);
+        put16(m + 2, fold(sum16(m, sizeof(m))));
+        uint64_t sent = scheduler_ticks();
+        send_ip_to_mac(mac, g_ip, dst, PROTO_ICMP, m, sizeof(m));
+        bool unreachable = false;
+        uint8_t ttl = 0;
+        // Only an echo reply that carries our identifier and sequence number counts.
+        bool got = wait_packet(TIMER_HZ * 2, [&](const Packet& p) {
+            if (p.proto != PROTO_ICMP || p.len < 8 || fold(sum16(p.data, p.len)) != 0) return false;
+            if (p.data[0] == 3 && p.len >= 36 && be16(p.data + 32) == id) { unreachable = true; return true; }
+            ttl = p.ttl;
+            return p.data[0] == 0 && p.src == dst && be16(p.data + 4) == id && be16(p.data + 6) == seq;
+        });
+        if (got && !unreachable) {
+            ++replies;
+            console_print("Reply from ");
+            net_print_ip(dst.b);
+            console_print(": time");
+            uint64_t ms = (scheduler_ticks() - sent) * 1000 / TIMER_HZ;
+            console_print(ms < 10 ? "<" : "=");
+            console_print_u64(ms < 10 ? 10 : ms);
+            console_print("ms TTL=");
+            console_print_u64(ttl);
+            console_putchar('\n');
+            if (seq < COUNT) task_sleep(TIMER_HZ / 2);
+        } else {
+            console_print(unreachable ? "Destination unreachable.\n" : "Request timed out.\n");
         }
     }
-
-    console_print("[DNS] Query timed out.\n");
-    return false;
-}
-
-} // namespace BriansKernel
-
-namespace {
-
-uint16_t tcp_checksum(const uint8_t srcIp[4], const uint8_t dstIp[4],
-                      const uint8_t* tcpSeg, size_t tcpLen) {
-    uint8_t pseudo[1600] = {};
-    for (int i = 0; i < 4; ++i) pseudo[i] = srcIp[i];
-    for (int i = 0; i < 4; ++i) pseudo[4 + i] = dstIp[i];
-    pseudo[9]  = 6; // TCP
-    pseudo[10] = static_cast<uint8_t>(tcpLen >> 8);
-    pseudo[11] = static_cast<uint8_t>(tcpLen & 0xFF);
-    for (size_t i = 0; i < tcpLen && (12 + i) < sizeof(pseudo); ++i) {
-        pseudo[12 + i] = tcpSeg[i];
-    }
-    return internet_checksum(pseudo, 12 + tcpLen);
-}
-
-void send_tcp_packet(const uint8_t dstMac[6], const uint8_t dstIp[4],
-                     uint16_t srcPort, uint16_t dstPort,
-                     uint32_t seqNum, uint32_t ackNum, uint8_t flags,
-                     const uint8_t* payload, size_t payloadLen) {
-    size_t tcpLen = 20 + payloadLen;
-    size_t ipLen  = 20 + tcpLen;
-    size_t totLen = 14 + ipLen;
-    if (totLen > 1514) return;
-
-    uint8_t pkt[1518] = {};
-    for (int i = 0; i < 6; ++i) pkt[i] = dstMac[i];
-    for (int i = 0; i < 6; ++i) pkt[6 + i] = g_mac[i];
-    pkt[12] = 0x08; pkt[13] = 0x00;
-
-    // IPv4 Header (@ 14)
-    pkt[14] = 0x45;
-    pkt[16] = static_cast<uint8_t>(ipLen >> 8);
-    pkt[17] = static_cast<uint8_t>(ipLen & 0xFF);
-    pkt[18] = 0x42; pkt[19] = 0x01;
-    pkt[22] = 64;
-    pkt[23] = 6; // TCP
-    for (int i = 0; i < 4; ++i) pkt[26 + i] = g_localIp[i];
-    for (int i = 0; i < 4; ++i) pkt[30 + i] = dstIp[i];
-    uint16_t ipCsum = internet_checksum(pkt + 14, 20);
-    pkt[24] = static_cast<uint8_t>(ipCsum >> 8);
-    pkt[25] = static_cast<uint8_t>(ipCsum & 0xFF);
-
-    // TCP Header (@ 34)
-    uint8_t* tcp = pkt + 34;
-    tcp[0]  = static_cast<uint8_t>(srcPort >> 8);
-    tcp[1]  = static_cast<uint8_t>(srcPort & 0xFF);
-    tcp[2]  = static_cast<uint8_t>(dstPort >> 8);
-    tcp[3]  = static_cast<uint8_t>(dstPort & 0xFF);
-    tcp[4]  = static_cast<uint8_t>((seqNum >> 24) & 0xFF);
-    tcp[5]  = static_cast<uint8_t>((seqNum >> 16) & 0xFF);
-    tcp[6]  = static_cast<uint8_t>((seqNum >> 8) & 0xFF);
-    tcp[7]  = static_cast<uint8_t>(seqNum & 0xFF);
-    tcp[8]  = static_cast<uint8_t>((ackNum >> 24) & 0xFF);
-    tcp[9]  = static_cast<uint8_t>((ackNum >> 16) & 0xFF);
-    tcp[10] = static_cast<uint8_t>((ackNum >> 8) & 0xFF);
-    tcp[11] = static_cast<uint8_t>(ackNum & 0xFF);
-    tcp[12] = 0x50; // Data offset = 5 (20 bytes)
-    tcp[13] = flags;
-    tcp[14] = 0x40; tcp[15] = 0x00; // Window = 16384
-
-    for (size_t i = 0; i < payloadLen; ++i) {
-        tcp[20 + i] = payload[i];
-    }
-
-    uint16_t csum = tcp_checksum(g_localIp, dstIp, tcp, tcpLen);
-    tcp[16] = static_cast<uint8_t>(csum >> 8);
-    tcp[17] = static_cast<uint8_t>(csum & 0xFF);
-
-    e1000_send_raw(pkt, totLen);
-}
-
-uint32_t read_be32(const uint8_t* p) {
-    return (static_cast<uint32_t>(p[0]) << 24) |
-           (static_cast<uint32_t>(p[1]) << 16) |
-           (static_cast<uint32_t>(p[2]) << 8)  |
-           static_cast<uint32_t>(p[3]);
-}
-
-} // namespace
-
-namespace BriansKernel {
-
-bool net_http_get(const char* hostname) {
-    if (!g_nicReady) {
-        console_print("[HTTP] Intel E1000 NIC offline.\n");
-        return false;
-    }
-    if (!hostname || hostname[0] == '\0') {
-        console_print("Usage: curl <hostname>\n");
-        return false;
-    }
-
-    uint8_t dstIp[4] = {};
-    if (!net_dns_lookup(hostname, dstIp)) {
-        return false;
-    }
-
-    uint8_t gwMac[6];
-    if (g_hasGatewayMac) {
-        for (int i = 0; i < 6; ++i) gwMac[i] = g_gatewayMac[i];
-    } else if (!resolve_gateway_mac(gwMac)) {
-        console_print("[HTTP] Gateway ARP failed.\n");
-        return false;
-    }
-
-    uint16_t srcPort = 49800;
-    uint16_t dstPort = 80;
-    uint32_t clientSeq = 0x10203040;
-    uint32_t serverSeq = 0;
-
-    console_print("[TCP] SYN -> ");
-    print_ipv4(dstIp);
-    console_print(":80...\n");
-
-    // 1. Send TCP SYN (0x02)
-    send_tcp_packet(gwMac, dstIp, srcPort, dstPort, clientSeq, 0, 0x02, nullptr, 0);
-
-    uint8_t rx[1520];
-    uint16_t rxLen = 0;
-    bool connected = false;
-
-    for (int spin = 0; spin < 4000000; ++spin) {
-        asm volatile("pause");
-        if (e1000_poll_rx(rx, &rxLen) && rxLen >= 54) {
-            if (rx[12] != 0x08 || rx[13] != 0x00 || rx[23] != 6) continue;
-            uint16_t rDstPort = (static_cast<uint16_t>(rx[36]) << 8) | rx[37];
-            uint8_t flags = rx[47];
-            if (rDstPort == srcPort && (flags & 0x12) == 0x12) { // SYN + ACK
-                serverSeq = read_be32(rx + 38);
-                clientSeq += 1;
-                serverSeq += 1;
-                connected = true;
-                break;
-            }
-        }
-    }
-
-    if (!connected) {
-        console_print("[TCP] Handshake timed out.\n");
-        return false;
-    }
-
-    // 2. Send TCP ACK (0x10) to complete 3-way handshake
-    send_tcp_packet(gwMac, dstIp, srcPort, dstPort, clientSeq, serverSeq, 0x10, nullptr, 0);
-    console_print("[TCP] Connected! Sending HTTP/1.0 GET /...\n\n");
-
-    // 3. Build HTTP/1.0 GET Request
-    char req[256];
-    size_t rlen = 0;
-    auto append_str = [&](const char* s) {
-        for (size_t i = 0; s[i] != '\0' && rlen < 250; ++i) req[rlen++] = s[i];
-    };
-    append_str("GET / HTTP/1.0\r\nHost: ");
-    append_str(hostname);
-    append_str("\r\nUser-Agent: BriansOS/0.1\r\nConnection: close\r\n\r\n");
-
-    send_tcp_packet(gwMac, dstIp, srcPort, dstPort, clientSeq, serverSeq, 0x18,
-                    reinterpret_cast<const uint8_t*>(req), rlen);
-    clientSeq += static_cast<uint32_t>(rlen);
-
-    // 4. Receive HTTP response segments and print up to 640 readable chars
-    size_t printedChars = 0;
-    for (int spin = 0; spin < 6000000; ++spin) {
-        asm volatile("pause");
-        if (e1000_poll_rx(rx, &rxLen) && rxLen >= 54) {
-            if (rx[12] != 0x08 || rx[13] != 0x00 || rx[23] != 6) continue;
-            uint16_t rDstPort = (static_cast<uint16_t>(rx[36]) << 8) | rx[37];
-            if (rDstPort != srcPort) continue;
-
-            uint16_t ipTotLen = (static_cast<uint16_t>(rx[16]) << 8) | rx[17];
-            uint8_t ipHdrLen  = (rx[14] & 0x0F) * 4;
-            uint8_t tcpHdrLen = ((rx[14 + ipHdrLen + 12] >> 4) & 0x0F) * 4;
-            uint8_t flags     = rx[14 + ipHdrLen + 13];
-            uint32_t segSeq   = read_be32(rx + 14 + ipHdrLen + 4);
-
-            size_t hdrBytes = 14 + ipHdrLen + tcpHdrLen;
-            size_t dataLen  = (ipTotLen > ipHdrLen + tcpHdrLen) ? (ipTotLen - ipHdrLen - tcpHdrLen) : 0;
-
-            if (dataLen > 0 && hdrBytes + dataLen <= rxLen) {
-                for (size_t b = 0; b < dataLen && printedChars < 640; ++b) {
-                    char ch = static_cast<char>(rx[hdrBytes + b]);
-                    if (ch == '\r') continue;
-                    if (ch == '\n' || (ch >= ' ' && ch <= '~')) {
-                        console_putchar(ch);
-                        ++printedChars;
-                    }
-                }
-                serverSeq = segSeq + static_cast<uint32_t>(dataLen);
-                send_tcp_packet(gwMac, dstIp, srcPort, dstPort, clientSeq, serverSeq, 0x10, nullptr, 0);
-            }
-
-            if (flags & 0x01) { // FIN received
-                serverSeq += 1;
-                send_tcp_packet(gwMac, dstIp, srcPort, dstPort, clientSeq, serverSeq, 0x11, nullptr, 0);
-                break;
-            }
-        }
-    }
-
-    console_print("\n\n[HTTP] Connection closed.\n");
-    return printedChars > 0;
+    console_print("Replies received: ");
+    console_print_u64(static_cast<uint64_t>(replies));
+    console_print(" of 4\n");
 }
 
 } // namespace BriansKernel

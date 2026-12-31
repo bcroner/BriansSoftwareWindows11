@@ -21,6 +21,7 @@ struct [[gnu::packed]] IDTPointer {
     uint64_t base;
 };
 
+// Matches the push order in interrupts.S followed by the CPU's IRETQ frame.
 struct [[gnu::packed]] InterruptFrame {
     uint64_t r15, r14, r13, r12, r11, r10, r9, r8;
     uint64_t rbp, rdi, rsi, rdx, rcx, rbx, rax;
