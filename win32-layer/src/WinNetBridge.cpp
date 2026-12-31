@@ -15,6 +15,12 @@ namespace {
 
 bool g_attached = false;
 
+#ifdef MSG_NOSIGNAL
+constexpr int SEND_FLAGS = MSG_NOSIGNAL;
+#else
+constexpr int SEND_FLAGS = 0;
+#endif
+
 // BriansSoftwareNet copies names into fixed buffers without checking their
 // length, so anything it could not hold is refused here.
 bool fits_shared_stack(const char* host, const char* path) {
@@ -44,6 +50,10 @@ int host_http_get(const std::string& host, const std::string& port, const char* 
         timeval limit{10, 0};
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit));
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof(limit));
+#ifdef SO_NOSIGPIPE // macOS: report a closed connection as an error, not a signal
+        int on = 1;
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+#endif
         if (connect(fd, a->ai_addr, a->ai_addrlen) != 0) {
             close(fd);
             fd = -1;
@@ -56,7 +66,7 @@ int host_http_get(const std::string& host, const std::string& port, const char* 
                       "\r\nUser-Agent: BriansSoftwareNet/1.0\r\nConnection: close\r\n\r\n";
     size_t sent = 0;
     while (sent < req.size()) {
-        ssize_t n = send(fd, req.data() + sent, req.size() - sent, 0);
+        ssize_t n = send(fd, req.data() + sent, req.size() - sent, SEND_FLAGS);
         if (n <= 0) break;
         sent += static_cast<size_t>(n);
     }
